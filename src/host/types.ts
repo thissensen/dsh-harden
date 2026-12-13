@@ -197,6 +197,17 @@ export interface SessionEventLike {
     }
 }
 
+/**
+ * 会话的来源分类（平台的 `SessionOrigin`）。
+ *
+ * - `subagent`：子代理的子会话；
+ * - `side`：从另一个会话 fork 出来的侧会话；
+ * - `rewind`：撤销消息后取代源会话的子会话（平台按普通会话列出与使用）。
+ *
+ * **缺席 = 普通主会话**。压缩口径与非主会话判定都读它。
+ */
+export type SessionOrigin = 'subagent' | 'side' | 'rewind'
+
 /** Session 里本项目用到的面。 */
 export interface SessionLike {
     /**
@@ -223,19 +234,31 @@ export interface SessionLike {
     /** 会话 id（压缩的摘要调用要原样透传）。 */
     readonly id?: string
     /**
-     * 会话头。压缩判定「主代理还是子代理」读 `origin`（子代理为 `'subagent'`）；
+     * 会话头。压缩判定「主代理还是子代理」读 `origin`（`subagent` 与 `side` 不是主会话）；
      * 子代理通知聚合读 `parentSession`（直接父会话 id，根代理没有）。
      */
     readonly header?: {
-        readonly origin?: string
+        readonly origin?: SessionOrigin
         readonly delegationDepth?: number
         readonly parentSession?: string
     }
 }
 
+/**
+ * agent 作用域自己的 cordis 上下文（`agent.ctx`）。
+ *
+ * **为什么只声明 `get`**：`tools.restrict` 只在这个作用域里能调（全局层调用直接抛），
+ * 本插件的取法一律是 `agent.ctx.get('tools')`，没有别的成员可读。
+ */
+export interface AgentContextLike {
+    get<T = unknown>(name: string): T | undefined
+}
+
 /** Agent 里本项目用到的面。 */
 export interface AgentLike {
     readonly session: SessionLike
+    /** agent 作用域自己的上下文；注册表里的条目都带它，「按 agent 收窄工具」要用。 */
+    readonly ctx?: AgentContextLike
     /** 投递一条引导消息；回合收尾边界上用它把回合掰回再走一步。平台 `Agent` 必供。 */
     steer(message: unknown): void
     /** agent 的选项；压缩的摘要调用用它做 provider/model 的兜底来源。 */
@@ -319,10 +342,20 @@ export interface InboxMessageLike {
     readonly source?: MessageSourceLike
 }
 
-/** Agent 里聚合模块用到的面。 */
-export interface AggregationAgentLike {
+/**
+ * agent 注册表里一条目的公共面：身份、会话与 agent 作用域上下文。
+ *
+ * 每个活跃 agent 都带 `ctx`，而工具收窄（`tools.restrict`）只能在这个作用域里调，
+ * 所以「按 agent 关掉某个工具」必须从这里取上下文。
+ */
+export interface AgentRegistryEntryLike {
     readonly id: string
     readonly session: SessionLike
+    readonly ctx?: AgentContextLike
+}
+
+/** Agent 里聚合模块用到的面。 */
+export interface AggregationAgentLike extends AgentRegistryEntryLike {
     readonly inbox: InboxLike
     /** 排队一条普通后续回合并唤醒（兜底投递用）。 */
     followup(message: unknown): void

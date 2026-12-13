@@ -15,7 +15,8 @@
  * （`读会话记录`，「查看会话」这类没打开过的会话）。
  *
  * **平台包动态定位**：不静态 import（不往 peerDependencies 加包、不动链接脚本），定位与加载交给
- * `session-repair.ts` 的两候选加载（坑 22 / 坑 27），目标包换成 `dsh-session`。
+ * `session-repair.ts` 的两候选加载（坑 22 / 坑 27）。rc.1 起这两个函数在 `dsh-session-store`，
+ * 早先的 `dsh-session` 仍是候选——两个包名都要试，理由见 `记录通道包目录名组`。
  *
  * @module dsh-harden/plugin-record
  */
@@ -34,21 +35,16 @@ const 拦截记录名 = `plugin:${记录名后缀}`
 const 记录数据版本 = 1
 
 /**
- * 记录通道所在包：`dsh-session` 提供 `appendPluginRecord` / `pluginRecordOf`。
- * `包目录名` 是它在 `@deepseek-ai` 下的一级目录名（定位器按它取包、也按它作返回映射的键），
- * `包名` 是完整包名（候选解析用），两者不能混。
+ * 记录通道所在的包目录名组（`@deepseek-ai` 下的一级目录名），按优先级排。
+ *
+ * **两个都要试**：0.3.0 起 `appendPluginRecord` / `pluginRecordOf` 迁到 `dsh-session-store`，
+ * 早先的 `dsh-session` 不再导出它们；而实测 `~/.dsh/profiles/node_modules/@deepseek-ai` 里
+ * **没有 `dsh-session-store` 目录**（L 层缺该包），所以只认任一个都会在真机上扑空。
+ *
+ * **不能一起塞进 `加载平台包组` 的必需包名组**：那个函数要求每个必需包都存在、缺一个就抛，
+ * 两个一起给等于「两个都在才算命中」。这里按目录名逐个探测。
  */
-const 记录通道包目录名 = 'dsh-session'
-const 记录通道包名 = `@deepseek-ai/${记录通道包目录名}`
-
-/**
- * 定位候选组：先直接解析目标包（插件装进 profile 内、与平台包同树时成立），失败再以锚点 `dsh-agent`
- * 反推 `@deepseek-ai` 目录（`link:` 装法下只有它被链进插件，见坑 22）。
- */
-const 记录通道候选组: 平台包候选[] = [
-    { 包名: 记录通道包名, 说明: `直接解析 ${记录通道包名}` },
-    { 包名: 锚点包名, 说明: `锚点包 ${锚点包名}` },
-]
+const 记录通道包目录名组 = ['dsh-session-store', 'dsh-session']
 
 /** 平台 `plugin:` 记录通道的最小面（动态加载，形状自备，不 import 平台类型）。 */
 interface 平台记录通道 {
@@ -67,10 +63,21 @@ interface 会话读取缓存 {
 }
 
 /**
- * 探测结果：`undefined` = 还没探过，`null` = 这条通道在本进程不可用。
+ * 命中的记录通道。
+ *
+ * 带上**来源包目录名**：两个包导出同名函数，排障先得知道这次是从哪个包加载来的。
+ */
+interface 记录通道命中 {
+    通道: 平台记录通道
+    来源包目录名: string
+}
+
+/**
+ * 探测缓存：`undefined` = 还没探过，`null` = 这条通道在本进程不可用。
+ *
  * **探测一次定型，成败都缓存**——同步 require 的加载结果是确定的，插件热重载会重建本模块、缓存自然清空。
  */
-let 记录通道探测结果: 平台记录通道 | null | undefined
+let 记录通道探测结果: 记录通道命中 | null | undefined
 
 /** 按会话对象缓存的读取进度；会话对象被回收时缓存一起回收。 */
 const 记录读取缓存组 = new WeakMap<object, 会话读取缓存>()
@@ -94,8 +101,8 @@ let 是否已警告通道缺席 = false
  * @param logger - 日志出口；本模块不持有平台上下文，日志口由调用方给。
  */
 export function writeRetryInterceptRecord(会话: SessionLike, 记录: 拦截记录, logger?: Logger): void {
-    const 记录通道 = 探测记录通道()
-    if (记录通道 === null) {
+    const 探测 = 探测记录通道()
+    if (探测 === null) {
         if (是否已警告通道缺席 === false) {
             logger?.warn?.('[harden] 本进程没有 plugin: 记录通道（平台包加载失败或没导出那两个函数），本次拦截记录未落日志')
             是否已警告通道缺席 = true
@@ -106,7 +113,7 @@ export function writeRetryInterceptRecord(会话: SessionLike, 记录: 拦截记
 
     try {
         // 落进日志的数据带版本号，另有四个与内存记录同义的字段；读回时版本号不进对外形状。
-        记录通道.appendPluginRecord(会话, 拦截记录名, {
+        探测.通道.appendPluginRecord(会话, 拦截记录名, {
             数据版本: 记录数据版本,
             回合: 记录.回合,
             步: 记录.步,
@@ -115,7 +122,10 @@ export function writeRetryInterceptRecord(会话: SessionLike, 记录: 拦截记
         })
 
     } catch (err) {
-        logger?.warn?.('[harden] 重试链拦截记录写入会话日志失败，已跳过（内存账本仍持有）', err)
+        logger?.warn?.(
+            `[harden] 重试链拦截记录写入会话日志失败（通道来自 ${探测.来源包目录名}），已跳过（内存账本仍持有）`,
+            err,
+        )
     }
 }
 
@@ -194,27 +204,45 @@ export async function 读会话记录(会话查询: 会话查询面, 会话ID: s
 /**
  * 探测本进程可用的平台记录通道。
  *
- * 判定：模块上 `appendPluginRecord` 与 `pluginRecordOf` **都是 function** 才启用——这两个函数是这条通道的
- * 读写面，缺任一说明本进程的平台模块没有它。
+ * 按 `记录通道包目录名组` **逐个**探测：每轮只问一个目录名（`加载平台包组` 要求每个必需包都存在，
+ * 两个一起给等于「两个都在才算命中」），定位失败与「包在但没导出」都换下一个目录名。
+ * 判定：模块上 `appendPluginRecord` 与 `pluginRecordOf` **都是 function** 才启用——这两个函数是这条
+ * 通道的读写面，缺任一说明这个包里没有它。命中即定型（记下来源包目录名）。
  * **探测一次定型**：成败都写进缓存，之后的调用直接取用；同步 require 的加载结果不会变。
  */
-function 探测记录通道(): 平台记录通道 | null {
+function 探测记录通道(): 记录通道命中 | null {
     if (记录通道探测结果 !== undefined) return 记录通道探测结果
 
-    try {
-        const 包组 = 加载平台包组([记录通道包目录名], 记录通道候选组)
-        const 候选模块 = 包组[记录通道包目录名] as 平台记录通道 | undefined
-        const 有记录通道读写面 =
-            候选模块 !== undefined &&
-            typeof 候选模块.appendPluginRecord === 'function' &&
-            typeof 候选模块.pluginRecordOf === 'function'
-        记录通道探测结果 = 有记录通道读写面 ? 候选模块 : null
+    for (const 包目录名 of 记录通道包目录名组) {
+        const 包名 = `@deepseek-ai/${包目录名}`
+        // 候选一直接解析目标包（插件装进 profile 内、与平台包同树时成立），候选二以锚点 `dsh-agent`
+        // 反推 `@deepseek-ai` 目录（`link:` 装法下只有它被链进插件，见坑 22）。
+        const 候选组: 平台包候选[] = [
+            { 包名, 说明: `直接解析 ${包名}` },
+            { 包名: 锚点包名, 说明: `锚点包 ${锚点包名}` },
+        ]
 
-    } catch {
-        // 定位/加载失败（本机没有平台包、目录派生不出来）：静默降级，结果同样定型，不再重探。
-        记录通道探测结果 = null
+        let 候选模块: 平台记录通道 | undefined
+        try {
+            const 包组 = 加载平台包组([包目录名], 候选组)
+            候选模块 = 包组[包目录名] as 平台记录通道 | undefined
+
+        } catch {
+            // 定位/加载失败（本机没有这个包、目录派生不出来）：换下一个包目录名。
+            continue
+        }
+
+        // 这两个函数是通道的读写面：缺任一说明这个包里没有它，同样换下一个包目录名。
+        if (候选模块 === undefined) continue
+        if (typeof 候选模块.appendPluginRecord !== 'function') continue
+        if (typeof 候选模块.pluginRecordOf !== 'function') continue
+
+        记录通道探测结果 = { 通道: 候选模块, 来源包目录名: 包目录名 }
+        return 记录通道探测结果
     }
 
+    // 两包都没命中（本机没有平台包 / 都没导出那两个函数）：静默降级，结果同样定型，不再重探。
+    记录通道探测结果 = null
     return 记录通道探测结果
 }
 

@@ -3,8 +3,11 @@
  *
  * **为什么不导出私有函数。** `validateArgs` 与 `resolveWorkdir` 全仓各只有一处引用，为了测试
  * 把它们导出等于把内部实现变成对外承诺。这里改走真实入口：`mountJobBackground` → 假 ctx 的
- * `inject` 立刻同步回调 → 从假 `tools.register` 捕获 definition 与注册选项 → 直接
+ * `inject` 立刻同步回调 → 从假 `tools.register` 捕获 definition → 直接
  * `await definition.execute(args, exec)`；参数校验与 workdir 解析因此都是被真实执行的。
+ *
+ * **为什么假 `register` 只收一个参数。** 0.3.0 起平台只收 definition，多传的第二参被静默丢弃
+ * （`.harness/05-坑册.md` 坑 48）；假函数若还按两参写，测出来的就是旧平台的形状。
  *
  * `defineTool` 的产物 `execute` 直接可调、入参形状就是 `(args, exec)`（已用探针核实）。
  *
@@ -43,11 +46,6 @@ interface 任务记录 {
     run(): { done: Promise<{ status: string; detail?: string }> }
 }
 
-/** `tools.register` 的第二个参数：本工具只用到步级准入判定。 */
-interface 注册选项 {
-    when: () => boolean
-}
-
 /** `defineTool` 产物里本测试用到的面。 */
 interface 工具定义面 {
     execute(args: unknown, exec: unknown): Promise<{ kind: string; jobId: string }>
@@ -60,14 +58,38 @@ interface 执行环境 {
     callId: string
 }
 
-/** 假宿主：注入立刻回调，服务按名现取，注册的 definition 与选项都记账。 */
+/** 一次 `tools.restrict` 的调用：收到的过滤面 + 它返回的 disposer 被调用过几次。 */
+interface 收窄记录 {
+    readonly deny: readonly string[] | undefined
+    撤销次数: number
+}
+
+/** 假 agent：只带 id 与 agent 作用域上下文（`get('tools')` 回同一份假 tools）。 */
+interface 假代理 {
+    readonly id: string
+    readonly ctx: { get<T>(name: string): T | undefined }
+}
+
+/** 假宿主：注入立刻回调，服务按名现取，注册、收窄与事件都记账。 */
 interface 假宿主 {
     readonly 依赖记录组: (readonly string[])[]
     readonly 请求记录组: 请求记录[]
     readonly 任务记录组: 任务记录[]
     readonly 注册组: 工具定义面[]
-    /** 每次注册收到的选项——开关改成平台步级准入后，判据在这里。 */
-    readonly 注册选项组: 注册选项[]
+    /** 每次 `register` 收到的实参个数：平台只收一个参数，多传的照样被静默丢弃。 */
+    readonly 注册实参个数组: number[]
+    /** 每次 `restrict` 的调用记录（含返回的 disposer 被撤销几次）。 */
+    readonly 收窄记录组: 收窄记录[]
+    /** 假注册表里的活跃 agent（用例可增删）。 */
+    readonly 代理组: 假代理[]
+    readonly 警告组: string[]
+    /** `ctx.effect` 注册时当场跑出来的清理函数（插件卸载时按注册顺序调）。 */
+    readonly 卸载组: (() => void)[]
+    造代理(标识: string): 假代理
+    /** 派发一条 `agent/created`（平台语义：新建 agent 后同步跑一遍监听器）；载荷原样给，用例可造残缺形状。 */
+    派发创建(载荷: unknown): void
+    /** 派发一条 `settings/document-updated`（设置页改完开关后的重挂信号）。 */
+    派发设置更新(): void
 }
 
 /** 造一次工具调用的执行环境。 */
@@ -82,15 +104,22 @@ function 造执行环境(): 执行环境 {
 /**
  * 挂一遍工具并返回各项记账。
  *
- * @param 是否启用 - 现取现解的开关判定（测试里可随时翻转）；注册时作为步级准入交给平台。
+ * @param 是否启用 - 现取现解的开关判定（用例可随时翻转）。
  * @param 启动错误 - 假 `shell.execute` 抛出的错误；不给就抛「不该被调用」的哨兵。
+ * @param 收窄错误 - 假 `tools.restrict` 抛出的错误（验「监听器不抛」那条）。
+ * @param 已有代理数 - 挂载**之前**就在注册表里的 agent 数（验「挂载即收窄」）。
  */
-function 造宿主(是否启用: () => boolean, 启动错误?: Error): 假宿主 {
+function 造宿主(是否启用: () => boolean, 启动错误?: Error, 收窄错误?: Error, 已有代理数 = 0): 假宿主 {
     const 依赖记录组: (readonly string[])[] = []
     const 请求记录组: 请求记录[] = []
     const 任务记录组: 任务记录[] = []
     const 注册组: 工具定义面[] = []
-    const 注册选项组: 注册选项[] = []
+    const 注册实参个数组: number[] = []
+    const 收窄记录组: 收窄记录[] = []
+    const 代理组: 假代理[] = []
+    const 警告组: string[] = []
+    const 卸载组: (() => void)[] = []
+    const 监听器组 = new Map<string, (...args: unknown[]) => unknown>()
 
     // 假 shell：resolve 记账后原样回抛——工具只消费 resolve 的结果，本测试也只断言那个入参。
     const 假shell = {
@@ -111,30 +140,74 @@ function 造宿主(是否启用: () => boolean, 启动错误?: Error): 假宿主
         },
     }
 
-    // 平台把第二个参数当步级准入：原样收下，由用例现取现判。
+    // 平台只收一个参数：用 rest 收下全部实参，个数本身就是要断言的事实。
     const 假tools = {
-        register(definition: 工具定义面, options: 注册选项): void {
-            注册组.push(definition)
-            注册选项组.push(options)
+        register(...实参组: unknown[]): void {
+            注册实参个数组.push(实参组.length)
+            注册组.push(实参组[0] as 工具定义面)
+        },
+        restrict(过滤器: { deny?: readonly string[] }): () => void {
+            if (收窄错误 !== undefined) throw 收窄错误
+
+            const 记录: 收窄记录 = { deny: 过滤器.deny, 撤销次数: 0 }
+            收窄记录组.push(记录)
+
+            return (): void => {
+                记录.撤销次数 += 1
+            }
         },
     }
 
-    const 服务表: Record<string, unknown> = { shell: 假shell, jobs: 假jobs, tools: 假tools }
+    const 假agents = {
+        list: (): 假代理[] => 代理组,
+    }
 
-    // 外层与内层两个假上下文共用同一套服务取用与注入回调。
+    /** 造一个假代理：`ctx.get('tools')` 回同一份假 tools（restrict 只能在 agent 作用域里调）。 */
+    function 造代理(标识: string): 假代理 {
+        return {
+            id: 标识,
+            ctx: {
+                get<T>(name: string): T | undefined {
+                    const 服务 = name === 'tools' ? 假tools : undefined
+                    return 服务 as T | undefined
+                },
+            },
+        }
+    }
+
+    for (let index = 0; index < 已有代理数; index += 1) 代理组.push(造代理(`已有-${index + 1}`))
+
+    const 服务表: Record<string, unknown> = {
+        shell: 假shell,
+        jobs: 假jobs,
+        tools: 假tools,
+        agents: 假agents,
+    }
+
+    // 外层与内层两个假上下文共用同一套服务取用、注入回调与事件记账。
     const 工具上下文: Ctx = {
         get<T>(name: string): T | undefined {
             return 服务表[name] as T | undefined
         },
-        // 本模块注册后不再监听事件，`Ctx` 的必供成员补个空桩。
-        on() {},
+        on(事件名: string, 监听器: (...args: unknown[]) => unknown): void {
+            监听器组.set(事件名, 监听器)
+        },
         inject(依赖组: readonly string[], callback: (ctx: Ctx) => void): void {
             依赖记录组.push(依赖组)
             callback(工具上下文)
         },
+        effect(执行函数: () => () => void): void {
+            卸载组.push(执行函数())
+        },
     }
 
-    const 日志: Logger = { info() {}, warn() {}, error() {} }
+    const 日志: Logger = {
+        info() {},
+        warn(消息: string) {
+            警告组.push(消息)
+        },
+        error() {},
+    }
     const 上下文: Ctx = { logger: 日志, ...工具上下文 }
 
     mountJobBackground(上下文, 日志, 是否启用)
@@ -144,7 +217,18 @@ function 造宿主(是否启用: () => boolean, 启动错误?: Error): 假宿主
         请求记录组,
         任务记录组,
         注册组,
-        注册选项组,
+        注册实参个数组,
+        收窄记录组,
+        代理组,
+        警告组,
+        卸载组,
+        造代理,
+        派发创建: (载荷) => {
+            监听器组.get('agent/created')?.(载荷)
+        },
+        派发设置更新: () => {
+            监听器组.get('settings/document-updated')?.()
+        },
     }
 }
 
@@ -257,7 +341,7 @@ describe('正常路径', () => {
         )
 
         expect(结果).toEqual({ kind: 'background', jobId: 任务ID })
-        expect(宿主.依赖记录组[0]).toEqual(['shell', 'jobs', 'tools'])
+        expect(宿主.依赖记录组[0]).toEqual(['shell', 'jobs', 'tools', 'agents'])
         expect(宿主.任务记录组[0].kind).toBe('job_background')
         expect(宿主.任务记录组[0].owner).toBe(代理ID)
         expect(宿主.任务记录组[0].label).toBe('跑个命令')
@@ -336,33 +420,115 @@ describe('启动失败的终态明细', () => {
     })
 })
 
-describe('设置开关', () => {
-    it('开关关掉时注册选项的 when 判 false', () => {
-        const 宿主 = 造宿主(() => false)
+describe('设置开关（按 agent 收窄工具）', () => {
+    it('关着挂载：注册表里已有的 agent 逐个被收窄一次，过滤面只有本工具', () => {
+        const 宿主 = 造宿主(() => false, undefined, undefined, 2)
 
-        expect(宿主.注册选项组[0].when()).toBe(false)
+        expect(宿主.收窄记录组.length).toBe(2)
+        for (const 记录 of 宿主.收窄记录组) expect(记录.deny).toEqual(['job_background'])
     })
 
-    it('翻回开启后 when 判 true，且全程只注册一次', () => {
-        let 启用中 = false
-        const 宿主 = 造宿主(() => 启用中)
+    it('关着挂载后新建 agent：agent/created 补挂一次收窄', () => {
+        const 宿主 = 造宿主(() => false)
+        const 新代理 = 宿主.造代理('新 agent')
 
-        expect(宿主.注册选项组[0].when()).toBe(false)
+        宿主.代理组.push(新代理)
+        宿主.派发创建({ agent: 新代理 })
+
+        expect(宿主.收窄记录组.length).toBe(1)
+        expect(宿主.收窄记录组[0].deny).toEqual(['job_background'])
+    })
+
+    it('开着挂载：一个 agent 都不收窄，工具照常注册', () => {
+        const 宿主 = 造宿主(() => true, undefined, undefined, 2)
+
+        expect(宿主.收窄记录组).toEqual([])
+        expect(宿主.注册组.length).toBe(1)
+    })
+
+    it('关→开：撤销收窄（disposer 被调用），之后不再新增收窄', () => {
+        let 启用中 = false
+        const 宿主 = 造宿主(() => 启用中, undefined, undefined, 1)
+
+        expect(宿主.收窄记录组.length).toBe(1)
 
         启用中 = true
+        宿主.派发设置更新()
 
-        expect(宿主.注册选项组[0].when()).toBe(true)
-        expect(宿主.注册选项组.length).toBe(1)
+        expect(宿主.收窄记录组[0].撤销次数).toBe(1)
+        expect(宿主.收窄记录组.length).toBe(1)
     })
 
-    it('开关关掉但直接调用 execute 仍会真的起 job', async () => {
+    it('开→关：全量重挂；重复触发后每个 agent 上仍只有一条生效的收窄', () => {
+        let 启用中 = true
+        const 宿主 = 造宿主(() => 启用中, undefined, undefined, 2)
+
+        expect(宿主.收窄记录组).toEqual([])
+
+        启用中 = false
+        宿主.派发设置更新()
+
+        expect(宿主.收窄记录组.length).toBe(2)
+
+        // 重复触发：先撤后加（不靠「已 deny 就跳过」的记账），最终仍是每 agent 一条生效。
+        宿主.派发设置更新()
+
+        const 生效组 = 宿主.收窄记录组.filter((记录) => 记录.撤销次数 === 0)
+        expect(生效组.length).toBe(2)
+        expect(宿主.收窄记录组.slice(0, 2).map((记录) => 记录.撤销次数)).toEqual([1, 1])
+    })
+
+    it('插件卸载时把已有收窄全部撤销（disposer 挂在 agent 作用域上，不随卸载失效）', () => {
+        const 宿主 = 造宿主(() => false, undefined, undefined, 2)
+
+        expect(宿主.收窄记录组.map((记录) => 记录.撤销次数)).toEqual([0, 0])
+        expect(宿主.卸载组.length).toBe(1)
+
+        for (const 清理 of 宿主.卸载组) 清理()
+
+        // 不撤的话旧 deny 会留到 agent 销毁：热重载后新实例的账本里没有这笔，无从收拾。
+        expect(宿主.收窄记录组.map((记录) => 记录.撤销次数)).toEqual([1, 1])
+    })
+
+    it('restrict 抛错不外泄：挂载与 agent/created 都不抛，各只 warn 一行', () => {
+        const 宿主 = 造宿主(() => false, undefined, new Error('restrict 只能在 agent 作用域里调'), 1)
+        const 新代理 = 宿主.造代理('新 agent')
+
+        宿主.代理组.push(新代理)
+        expect(() => 宿主.派发创建({ agent: 新代理 })).not.toThrow()
+
+        expect(宿主.警告组.length).toBe(2)
+        for (const 行 of 宿主.警告组) expect(行).toContain('收窄失败')
+    })
+
+    it('agent/created 载荷缺 agent 时不抛（serial 事件，监听器抛错 = 建不出 agent）', () => {
         const 宿主 = 造宿主(() => false)
 
-        // 准入判在平台侧（when 决定声明与派发），工具内不再自查：
-        // 绕开平台直接调 definition.execute 就该照常跑，留残影说明旧的那道兜底没删净。
-        const 结果 = await 宿主.注册组[0].execute({ command: 'echo hi' }, 造执行环境())
+        // 载荷形状由平台给，认不出就跳过：这里直接派一条空载荷。
+        expect(() => 宿主.派发创建({})).not.toThrow()
 
-        expect(结果).toEqual({ kind: 'background', jobId: 任务ID })
-        expect(宿主.任务记录组.length).toBe(1)
+        expect(宿主.收窄记录组).toEqual([])
+        expect(宿主.警告组).toEqual([])
+    })
+
+    it('全程只注册一次，且 register 只收到一个实参', () => {
+        const 宿主 = 造宿主(() => true, undefined, undefined, 1)
+
+        宿主.派发设置更新()
+        宿主.派发设置更新()
+
+        expect(宿主.注册组.length).toBe(1)
+        expect(宿主.注册实参个数组).toEqual([1])
+    })
+
+    it('关掉后直调 execute 被自守拦下，不起 job', async () => {
+        const 宿主 = 造宿主(() => false)
+
+        // 平台侧的 deny 收窄只在 agent 作用域生效；绕开派发直调这一层必须由工具自己拦。
+        await expect(宿主.注册组[0].execute({ command: 'echo hi' }, 造执行环境()))
+            .rejects.toThrow('job_background 已在设置里关闭')
+
+        expect(宿主.任务记录组.length).toBe(0)
+        expect(宿主.请求记录组.length).toBe(0)
     })
 })

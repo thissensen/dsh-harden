@@ -10,7 +10,7 @@
  *   3. 挂一个 `settings.section`，渲染 `HardenPanel`。
  *
  * **只注册一个 `settings.section`。** 平台在渲染 section 列表时，第二个注册会抛错并让
- * 整页空白（参考项目的 client/index.ts 有同样注释）。
+ * 整页空白。
  *
  * 除设置页 section 外，本壳还注册三处会话界面提示，都显示成一行浅色系统提示：
  *

@@ -263,6 +263,9 @@ function takeRecords(state: AggregationState, parentId: string): SettlementRecor
  * 该父名下还有没有别的活跃子代理。
  *
  * 直接子代理的判定与 `dsh-subagent` 内部同款：会话头的 `parentSession` 指向父会话。
+ * **但 `parentSession` 不是子代理的充分条件**——`side`（fork 的侧会话）与 `rewind`
+ * （取代源会话的子会话）也带 `parentSession`，只看它会把这两类误算成「还没结算的兄弟」、
+ * 白白压住通知。所以还要 `origin === 'subagent'`（`.harness/05-坑册.md` 的模块六补充事实）。
  *
  * @param agents - agent 注册表。
  * @param parentId - 父会话 id。
@@ -274,9 +277,13 @@ function hasOtherLiveChild(
     parentId: string,
     excludedChildId: string,
 ): boolean {
-    return agents.list().some(
-        (candidate) => candidate.session.header?.parentSession === parentId && candidate.id !== excludedChildId,
-    )
+    return agents.list().some((candidate) => {
+        const 是同父会话 = candidate.session.header?.parentSession === parentId
+        const 是子代理来源 = candidate.session.header?.origin === 'subagent'
+        const 不是被排除者 = candidate.id !== excludedChildId
+
+        return 是同父会话 && 是子代理来源 && 不是被排除者
+    })
 }
 
 /**

@@ -23,6 +23,7 @@ import type {
     InboxMessageLike,
     Logger,
     MessageSourceLike,
+    SessionOrigin,
 } from '../src/host/types.js'
 import { DEFAULT_SUBAGENT_AGGREGATION, defaultConfig, readConfig } from '../src/host/config.js'
 import { mountSubagentAggregation } from '../src/host/subagent-aggregate.js'
@@ -84,17 +85,22 @@ interface 代理桩 extends AggregationAgentLike {
  * @param 会话标识 - agent 的会话 id。
  * @param 所属父会话 - 会话头里的 `parentSession`；根代理传 undefined。
  * @param 落空通知组 - 这些消息在收件箱里已取不到：两个 inbox 方法对它们一律回 false。
+ * @param origin - 会话头里的来源；`null` = 不写这个字段（普通会话）。
+ *   `side` / `rewind` 也带 `parentSession`，但不算活跃子代理。
  */
 function 造代理(
     会话标识: string,
     所属父会话: string | undefined,
     落空通知组: readonly string[] = [],
+    origin: SessionOrigin | null = 'subagent',
 ): 代理桩 {
     const 调用: 代理调用记录 = { 摘除组: [], 替换组: [], 跟进组: [] }
+    // 显式传 undefined 会被默认值吃掉，所以「不写 origin」用 null 表达。
+    const 会话头 = origin === null ? { parentSession: 所属父会话 } : { parentSession: 所属父会话, origin }
 
     return {
         id: 会话标识,
-        session: { header: { parentSession: 所属父会话 }, snapshotEvents: () => [] },
+        session: { header: 会话头, snapshotEvents: () => [] },
         inbox: {
             remove: (消息标识: string) => {
                 调用.摘除组.push(消息标识)
@@ -112,6 +118,16 @@ function 造代理(
         },
         调用,
     }
+}
+
+/**
+ * 造一个根代理桩（没有父会话、也没有 origin：普通主会话）。
+ *
+ * @param 会话标识 - 父会话 id。
+ * @param 落空通知组 - 这些消息在收件箱里已取不到。
+ */
+function 造根代理(会话标识: string, 落空通知组: readonly string[] = []): 代理桩 {
+    return 造代理(会话标识, undefined, 落空通知组, null)
 }
 
 /**
@@ -261,7 +277,7 @@ interface 聚合现场 {
  */
 function 走完整聚合流程(最后一条已取走: boolean = false): 聚合现场 {
     const 环境 = 挂载聚合规则(true)
-    const 父代理 = 造代理(父会话, undefined, 最后一条已取走 ? ['通知丙'] : [])
+    const 父代理 = 造根代理(父会话, 最后一条已取走 ? ['通知丙'] : [])
     const 子代理甲 = 造代理(子会话甲, 父会话)
     const 子代理乙 = 造代理(子会话乙, 父会话)
     const 子代理丙 = 造代理(子会话丙, 父会话)
@@ -289,7 +305,7 @@ interface 兜底现场 {
  */
 function 压住甲结算通知(): 兜底现场 {
     const 环境 = 挂载聚合规则(true)
-    const 父代理 = 造代理(父会话, undefined)
+    const 父代理 = 造根代理(父会话)
     const 子代理甲 = 造代理(子会话甲, 父会话)
     const 子代理乙 = 造代理(子会话乙, 父会话)
     环境.设置活跃代理组([父代理, 子代理甲, 子代理乙])
@@ -305,7 +321,7 @@ describe('子代理通知聚合', () => {
     describe('结算通知到达（agent/inbox/inserted）', () => {
         it('开关关：整条通知原样放行，不碰收件箱', () => {
             const 环境 = 挂载聚合规则(false)
-            const 父代理 = 造代理(父会话, undefined)
+            const 父代理 = 造根代理(父会话)
             const 子代理甲 = 造代理(子会话甲, 父会话)
             const 子代理乙 = 造代理(子会话乙, 父会话)
             环境.设置活跃代理组([父代理, 子代理甲, 子代理乙])
@@ -320,7 +336,7 @@ describe('子代理通知聚合', () => {
 
         it('非结算通知：用户发言不碰收件箱', () => {
             const 环境 = 挂载聚合规则(true)
-            const 父代理 = 造代理(父会话, undefined)
+            const 父代理 = 造根代理(父会话)
             const 子代理甲 = 造代理(子会话甲, 父会话)
             const 子代理乙 = 造代理(子会话乙, 父会话)
             环境.设置活跃代理组([父代理, 子代理甲, 子代理乙])
@@ -339,7 +355,7 @@ describe('子代理通知聚合', () => {
 
         it('单一子代理结算：原样放行，不摘不换', () => {
             const 环境 = 挂载聚合规则(true)
-            const 父代理 = 造代理(父会话, undefined)
+            const 父代理 = 造根代理(父会话)
             const 子代理甲 = 造代理(子会话甲, 父会话)
             环境.设置活跃代理组([父代理, 子代理甲])
 
@@ -354,7 +370,7 @@ describe('子代理通知聚合', () => {
 
         it('还有兄弟没结算：把通知摘出收件箱压住', () => {
             const 环境 = 挂载聚合规则(true)
-            const 父代理 = 造代理(父会话, undefined)
+            const 父代理 = 造根代理(父会话)
             const 子代理甲 = 造代理(子会话甲, 父会话)
             const 子代理乙 = 造代理(子会话乙, 父会话)
             环境.设置活跃代理组([父代理, 子代理甲, 子代理乙])
@@ -422,7 +438,7 @@ describe('子代理通知聚合', () => {
 
         it('remove 落空：这条不入账本，后续聚合不含它', () => {
             const 环境 = 挂载聚合规则(true)
-            const 父代理 = 造代理(父会话, undefined, ['通知甲'])
+            const 父代理 = 造根代理(父会话, ['通知甲'])
             const 子代理甲 = 造代理(子会话甲, 父会话)
             const 子代理乙 = 造代理(子会话乙, 父会话)
             const 子代理丙 = 造代理(子会话丙, 父会话)
@@ -443,7 +459,7 @@ describe('子代理通知聚合', () => {
         it('发送者自己不算兄弟：账本非空时最后一条照常聚合（发送者在册 / 已移除）', () => {
             // 发送者在册：它自己不能被算成自己的兄弟，否则会被继续压住而不是聚合。
             const 在册环境 = 挂载聚合规则(true)
-            const 在册父代理 = 造代理(父会话, undefined)
+            const 在册父代理 = 造根代理(父会话)
             const 在册子代理甲 = 造代理(子会话甲, 父会话)
             const 在册子代理乙 = 造代理(子会话乙, 父会话)
             在册环境.设置活跃代理组([在册父代理, 在册子代理甲, 在册子代理乙])
@@ -453,7 +469,7 @@ describe('子代理通知聚合', () => {
 
             // 发送者已从注册表移除：同样只剩它这一条，最后一条照常聚合。
             const 已移除环境 = 挂载聚合规则(true)
-            const 已移除父代理 = 造代理(父会话, undefined)
+            const 已移除父代理 = 造根代理(父会话)
             const 已移除子代理甲 = 造代理(子会话甲, 父会话)
             const 已移除子代理乙 = 造代理(子会话乙, 父会话)
             已移除环境.设置活跃代理组([已移除父代理, 已移除子代理甲, 已移除子代理乙])
@@ -469,11 +485,57 @@ describe('子代理通知聚合', () => {
             expect(取正文组(聚合消息入参组[1])).toContain('乙收尾正文')
         })
 
+        it('同 parentSession 但 origin 为 side：不算活跃子代理，通知不压', () => {
+            // side 是从另一个会话 fork 出来的侧会话，也带 parentSession，但它不是子代理：
+            // 只看 parentSession 会把侧会话当成「还没结算的兄弟」，把通知白压住。
+            const 环境 = 挂载聚合规则(true)
+            const 父代理 = 造根代理(父会话)
+            const 子代理甲 = 造代理(子会话甲, 父会话)
+            const 侧会话 = 造代理('sess-side', 父会话, [], 'side')
+            环境.设置活跃代理组([父代理, 子代理甲, 侧会话])
+
+            环境.喂插入(父代理, 造结算通知(子会话甲, '通知甲', '甲收尾正文'))
+
+            expect(父代理.调用.摘除组).toEqual([])
+            expect(父代理.调用.替换组).toEqual([])
+            expect(聚合消息入参组).toEqual([])
+        })
+
+        it('同 parentSession 但 origin 为 rewind：不算活跃子代理，通知不压', () => {
+            // rewind 是撤销消息后取代源会话的子会话，平台按普通会话列出与使用，同样不是子代理。
+            const 环境 = 挂载聚合规则(true)
+            const 父代理 = 造根代理(父会话)
+            const 子代理甲 = 造代理(子会话甲, 父会话)
+            const 回退会话 = 造代理('sess-rewind', 父会话, [], 'rewind')
+            环境.设置活跃代理组([父代理, 子代理甲, 回退会话])
+
+            环境.喂插入(父代理, 造结算通知(子会话甲, '通知甲', '甲收尾正文'))
+
+            expect(父代理.调用.摘除组).toEqual([])
+            expect(父代理.调用.替换组).toEqual([])
+            expect(聚合消息入参组).toEqual([])
+        })
+
+        it('同 parentSession 但 origin 缺席（普通会话）：不算活跃子代理，通知不压', () => {
+            // 会话头没有 origin = 普通会话；它带 parentSession 只是因为它是 fork 出来的普通会话。
+            const 环境 = 挂载聚合规则(true)
+            const 父代理 = 造根代理(父会话)
+            const 子代理甲 = 造代理(子会话甲, 父会话)
+            const 普通会话 = 造代理('sess-plain', 父会话, [], null)
+            环境.设置活跃代理组([父代理, 子代理甲, 普通会话])
+
+            环境.喂插入(父代理, 造结算通知(子会话甲, '通知甲', '甲收尾正文'))
+
+            expect(父代理.调用.摘除组).toEqual([])
+            expect(父代理.调用.替换组).toEqual([])
+            expect(聚合消息入参组).toEqual([])
+        })
+
         it('一次性（one-shot）子代理也算兄弟：通知照压（已知边界）', () => {
             // 模块判兄弟只看会话头的 parentSession，认不出「不会再发结算通知」的一次性子代理：
             // 那种子代理在线时，通知会被压住，直到下一条结算通知或 disposed 兜底。
             const 环境 = 挂载聚合规则(true)
-            const 父代理 = 造代理(父会话, undefined)
+            const 父代理 = 造根代理(父会话)
             const 子代理甲 = 造代理(子会话甲, 父会话)
             const 一次性子代理 = 造代理('sess-one-shot', 父会话)
             环境.设置活跃代理组([父代理, 子代理甲, 一次性子代理])

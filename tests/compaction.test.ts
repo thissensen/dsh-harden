@@ -30,6 +30,7 @@ import type {
     LlmService,
     Logger,
     SessionLike,
+    SessionOrigin,
     TokenMeterService,
 } from '../src/host/types.js'
 
@@ -58,7 +59,7 @@ function 造配置(contextCompaction: boolean, compactionScope: CompactionScope)
 }
 
 /** 造一个判定用的会话：判定只读会话头，其余字段按必填形状补齐（本用例不触达）。 */
-function 造会话(会话头?: { readonly origin?: string }): SessionLike {
+function 造会话(会话头?: { readonly origin?: SessionOrigin }): SessionLike {
     return {
         snapshotEvents: () => [],
         append: () => undefined,
@@ -215,39 +216,61 @@ async function 走一步(现场: 压缩现场, 会话: SessionLike): Promise<unk
 }
 
 describe('shouldCompactSession（总开关与压缩范围）', () => {
-    it('总开关关：任何范围下主代理与子代理都不压', () => {
+    /**
+     * 压缩口径矩阵（4 种会话来源 × 3 档范围）。
+     *
+     * `subagent` 与 `side` 是非主会话，`rewind` 与缺省按主会话算——依据是平台的
+     * `SessionOrigin` 注释：`side` 是从另一个会话 fork 的侧会话、`rewind` 是「撤销消息后
+     * 取代源会话」的子会话（平台按普通会话列出与使用）。
+     */
+    const 矩阵: {
+        readonly 场景: string
+        readonly 会话头: { readonly origin?: SessionOrigin } | undefined
+        readonly 期望: Record<CompactionScope, boolean>
+    }[] = [
+        {
+            场景: '会话头缺 origin（普通主会话）',
+            会话头: {},
+            期望: { all: true, main: true, subagent: false },
+        },
+        {
+            场景: 'origin = subagent',
+            会话头: { origin: 'subagent' },
+            期望: { all: true, main: false, subagent: true },
+        },
+        {
+            场景: 'origin = side（fork 的侧会话）',
+            会话头: { origin: 'side' },
+            期望: { all: true, main: false, subagent: true },
+        },
+        {
+            场景: 'origin = rewind（取代源会话的子会话）',
+            会话头: { origin: 'rewind' },
+            期望: { all: true, main: true, subagent: false },
+        },
+    ]
+
+    for (const 行 of 矩阵) {
+        it(`${行.场景}：三档范围按压缩口径矩阵判定`, () => {
+            for (const 范围 of ['all', 'main', 'subagent'] as const) {
+                expect(shouldCompactSession(造配置(true, 范围), 造会话(行.会话头))).toBe(行.期望[范围])
+            }
+        })
+    }
+
+    it('总开关关：任何来源、任何范围下都不压', () => {
         for (const 范围 of ['all', 'main', 'subagent'] as const) {
             const 配置 = 造配置(false, 范围)
 
-            expect(shouldCompactSession(配置, 造会话())).toBe(false)
-            expect(shouldCompactSession(配置, 造会话({ origin: 'subagent' }))).toBe(false)
+            for (const 行 of 矩阵) {
+                expect(shouldCompactSession(配置, 造会话(行.会话头))).toBe(false)
+            }
         }
     })
 
-    it('范围 all：主代理与子代理都压', () => {
-        const 配置 = 造配置(true, 'all')
-
-        expect(shouldCompactSession(配置, 造会话())).toBe(true)
-        expect(shouldCompactSession(配置, 造会话({ origin: 'subagent' }))).toBe(true)
-    })
-
-    it('范围 main：只压主代理，子代理保持原样', () => {
-        const 配置 = 造配置(true, 'main')
-
-        expect(shouldCompactSession(配置, 造会话())).toBe(true)
-        expect(shouldCompactSession(配置, 造会话({ origin: 'subagent' }))).toBe(false)
-    })
-
-    it('范围 subagent：只压子代理，主代理保持原样', () => {
-        const 配置 = 造配置(true, 'subagent')
-
-        expect(shouldCompactSession(配置, 造会话())).toBe(false)
-        expect(shouldCompactSession(配置, 造会话({ origin: 'subagent' }))).toBe(true)
-    })
-
-    it('会话头没有 origin（主代理）时按主代理算', () => {
-        expect(shouldCompactSession(造配置(true, 'main'), 造会话({}))).toBe(true)
-        expect(shouldCompactSession(造配置(true, 'subagent'), 造会话({}))).toBe(false)
+    it('会话头整个缺席（没有 header）时按主会话算', () => {
+        expect(shouldCompactSession(造配置(true, 'main'), 造会话())).toBe(true)
+        expect(shouldCompactSession(造配置(true, 'subagent'), 造会话())).toBe(false)
     })
 })
 

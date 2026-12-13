@@ -16,10 +16,12 @@
  * **timeoutMs 语义**（用户定稿）：填了 → `onExpiry: 'kill'`（到点杀）；不填 →
  * `onExpiry: 'none'`（不 arm 期限，靠 `job_kill` 手动停）。
  *
- * **启用开关交给平台的步级准入**（0.2.2）：`tools.register(definition, { when: isEnabled })` 注册一次，
- * 平台每一步对可见工具各求一次 `when`；返回 false 时该工具既不进模型可见的声明、也不能被派发。
- * 所以不再自己监听设置文档更新事件来摘除重挂——准入本来就要每步重算，
- * 插件侧再记一份只会多一处与平台判定打架的记账。
+ * **启用开关分两步**（0.3.0 起 `tools.register` 只收 definition，步级准入 `{ when }` 已被整条删除）：
+ * ① 按 agent 收窄——`tools.restrict({ deny: [TOOL_NAME] })` 只能在该 agent 自己的作用域里调
+ * （全局层调用直接抛），而本工具注册在插件层、对 agent 作用域正是「继承来的」，所以 deny 生效；
+ * 挂载时遍历 `ctx.agents.list()`、之后靠 `agent/created` 补挂，开关每次翻转都把全体 agent
+ * 先撤后加重挂（幂等，不需要自己记谁已经被 deny 过）。② `execute` 开头自守——收窄只管平台派发，
+ * 绕开派发的直调必须由工具自己拦。
  *
  * **不设 `outputLimitBytes`**：完成通知的内联上限（`inlineOutputBytes`，默认 2048 字节）
  * 与 `job_output` 的读取本来就是两档边界，生产方自拍一个上限只会把读取也一并截断。
@@ -44,7 +46,7 @@ import {
     validateEscalationArgs,
 } from '@deepseek-ai/dsh-sandbox'
 
-import type { Ctx, Logger } from './types.js'
+import type { AgentRegistryEntryLike, AgentRegistryService, Ctx, Logger } from './types.js'
 
 /** 工具名。与 job kind 同名——平台按 `<kind>-N` 生成 id。 */
 const TOOL_NAME = 'job_background'
@@ -138,9 +140,17 @@ interface JobOutcomeLike {
     result?: string
 }
 
-/** `ctx.tools.register` 返回精确 disposer；`when` 是步级准入判定（false ⇒ 既不进声明也不可派发）。 */
+/** `ctx.tools` 里本工具用到的面：注册只收 definition，开关改走按 agent 的收窄。 */
 interface ToolRuntimeLike {
-    register(definition: unknown, options?: { when?: () => boolean }): () => void
+    /** 注册工具并返回精确 disposer；工具常驻（开关靠收窄），返回值本工具不承接。 */
+    register(definition: unknown): () => void
+    /** 按 agent 收窄继承来的工具，返回精确 disposer。**只能在 agent 作用域里调**，全局层直接抛。 */
+    restrict(filter: ToolRestrictionLike): () => void
+}
+
+/** `tools.restrict` 的过滤面里本工具用到的成员：`deny` 可以命名尚未提供的工具。 */
+interface ToolRestrictionLike {
+    readonly deny: readonly string[]
 }
 
 /** `ctx.sandboxPolicy` 里本工具用到的面。 */
@@ -179,8 +189,9 @@ interface JobBackgroundArgs {
  *
  * code 按字段读、不判 `instanceof`：真出现两份 `dsh-llm` 时类身份对不上，按字段读照样能路由。
  *
- * rc.1 的 `SANDBOX_UNSUPPORTED_POLICY` 保留：桌面端内嵌运行时仍是 rc.1，那里仍会抛它；rc.2 已删该码，
- * 桌面端升到 rc.2 之后可以删掉这一条（两套产物各自独立升级，见 `.harness/05-坑册.md` 环境事实）。
+ * `SANDBOX_UNSUPPORTED_POLICY` 在 `0.3.0-rc.1` 整个平台包里零命中（不只 sandbox / llm 两个包），
+ * 桌面端内嵌运行时与安装目录现同为 `0.3.0-rc.1`，「旧运行时仍会抛它」这个理由已不成立；
+ * 这一条留不留待评估、暂按原样保留（两套产物各自独立升级，见 `.harness/05-坑册.md` 环境事实）。
  */
 const 沙箱错误说明表: ReadonlyMap<string, string> = new Map([
     ['SANDBOX_UNAVAILABLE', '沙箱不可用：本机没有可用的沙箱后端，命令未执行'],
@@ -415,29 +426,98 @@ const TOOL_DESCRIPTION =
 /**
  * 挂载 `job_background` 工具。
  *
- * 需要在组合里挂载 `shell` / `jobs` / `tools` 三个服务；任一缺失就如实降级
- * （打警告、不注册工具）。`shell` 带沙箱时一并 advertise 沙箱升级参数。
+ * 需要在组合里挂载 `shell` / `jobs` / `tools` / `agents` 四个服务；任一缺失就如实降级
+ * （打警告、不注册工具）。`shell` 带沙箱时一并 advertise 沙箱升级参数；`agents` 是
+ * 「关掉开关时按 agent 收窄」的挂点。
  *
  * @param ctx - cordis 上下文。
  * @param logger - 日志出口。
- * @param isEnabled - 现取现解包的启用判定，注册时作为平台的步级准入 `when`；默认恒 true。
+ * @param isEnabled - 现取现解包的启用判定；默认恒 true。
  */
 export function mountJobBackground(
     ctx: Ctx,
     logger: Logger,
     isEnabled: () => boolean = () => true,
 ): void {
-    ctx.inject(['shell', 'jobs', 'tools'], (jobCtx: Ctx) => {
+    ctx.inject(['shell', 'jobs', 'tools', 'agents'], (jobCtx: Ctx) => {
         const shell = jobCtx.get<ShellServiceLike>('shell')
         const jobs = jobCtx.get<JobsServiceLike>('jobs')
         const tools = jobCtx.get<ToolRuntimeLike>('tools')
+        const agents = jobCtx.get<AgentRegistryService>('agents')
 
-        if (shell === undefined || jobs === undefined || tools === undefined) {
+        // 逐项判空要写在条件里：TS 的类型窄化不穿过具名布尔别名（与 compaction.ts 的服务齐备守卫同款）。
+        if (shell === undefined || jobs === undefined || tools === undefined || agents === undefined) {
             logger.warn?.(
-                '[harden] job_background 未注册：缺少 shell / jobs / tools 服务之一',
+                '[harden] job_background 未注册：缺少 shell / jobs / tools / agents 服务之一',
             )
             return
         }
+
+        /**
+         * 已生效的收窄：键是 agent 对象本身，值是平台返回的精确 disposer。
+         *
+         * 只记「已经调过 restrict」的那些 agent——开关翻转与重复触发都靠「先撤后加」收敛，
+         * 不需要再记一份「谁该被 deny」的账。
+         */
+        const 收窄记录组 = new WeakMap<object, () => void>()
+
+        // 三个局部函数用箭头常量写：函数声明会丢掉上面那个 `agents` 判空带来的类型窄化（与
+        // ptc-budget.ts 的 `同步预算` 同款写法）。
+        /** 撤销一个 agent 上的收窄（没记过就什么都不做）。 */
+        const 撤销收窄 = (代理: AgentRegistryEntryLike): void => {
+            const 撤销 = 收窄记录组.get(代理)
+            if (撤销 === undefined) return
+
+            收窄记录组.delete(代理)
+            撤销()
+        }
+
+        /**
+         * 给一个 agent 收窄掉本工具。
+         *
+         * **必须自己 try-catch**：调用方含 `agent/created` 监听器，而那是 serial 模式——
+         * 监听器抛错会让平台建不出这个 agent。取不到 agent 作用域上下文时静默返回，
+         * 由 `execute` 开头的自守兜底。
+         */
+        const 应用收窄 = (代理: AgentRegistryEntryLike): void => {
+            if (isEnabled()) return
+
+            const agentTools = 代理.ctx?.get<ToolRuntimeLike>('tools')
+            if (agentTools === undefined) return
+
+            try {
+                收窄记录组.set(代理, agentTools.restrict({ deny: [TOOL_NAME] }))
+
+            } catch (err) {
+                logger.warn?.(`[harden] job_background 按 agent 收窄失败（${代理.id}），已跳过`, err)
+            }
+        }
+
+        /** 把开关的目标态推给所有活跃 agent：先撤后加，翻转与重复触发都幂等。 */
+        const 同步开关状态 = (): void => {
+            for (const 代理 of agents.list()) {
+                撤销收窄(代理)
+                应用收窄(代理)
+            }
+        }
+
+        // serial 事件：监听器抛错会让平台建不出 agent，所以形参按 unknown 收、内部再收窄（坑 5：逆变）；
+        // 载荷按可选链取，取不到 agent 就返回，别让 `代理.ctx` 抛出去（与 retry-intercept 同款）。
+        jobCtx.on('agent/created', (payloadRaw: unknown): void => {
+            const 代理 = (payloadRaw as { agent?: AgentRegistryEntryLike } | null)?.agent
+            if (代理 === null || typeof 代理 !== 'object') return
+
+            应用收窄(代理)
+        })
+
+        同步开关状态()
+        // 收窄的 disposer 挂在 agent 作用域上、不随插件卸载失效：不主动撤会留到 agent 销毁，
+        // 热重载后新实例的账本里没有它、无从收拾（与 ptc-budget 还原预算同款）。
+        jobCtx.effect(() => () => {
+            for (const 代理 of agents.list()) 撤销收窄(代理)
+        }, 'harden: job_background 收窄')
+        // 不按命名空间过滤：读一个布尔的成本可忽略，过滤反而多一处静默失效点。
+        jobCtx.on('settings/document-updated', () => 同步开关状态())
 
         const defaultMode = shell.sandboxMode
         const escalationModes: string[] = defaultMode === undefined ? [] : [...ESCALATION_TARGETS]
@@ -497,6 +577,9 @@ export function mountJobBackground(
                 ],
             },
             async execute(args, exec) {
+                // 收窄只管平台派发；绕开派发直调这一层必须由工具自己拦（关掉后不许真起 job）。
+                if (isEnabled() === false) throw Error('job_background 已在设置里关闭')
+
                 validateArgs(args)
 
                 const typedExec = exec as unknown as ExecLike
@@ -563,8 +646,9 @@ export function mountJobBackground(
             },
         })
 
-        // 开关交给平台的步级准入：关掉即不进声明、不可派发，不必自己记账与重算。
-        tools.register(definition, { when: isEnabled })
+        // 平台只收 definition（第二参 `{ when }` 在 0.3.0 已被整条删除）；工具常驻，
+        // 开关靠上面的按 agent 收窄 + execute 自守，返回值（disposer）不承接。
+        tools.register(definition)
         logger.info?.(
             `[harden] 工具 ${TOOL_NAME} 已注册（沙箱升级=${escalationModes.length > 0 ? '开' : '关'}）`,
         )

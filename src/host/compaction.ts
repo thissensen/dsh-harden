@@ -143,8 +143,12 @@ interface TransactionDeps {
  * 判定一次会话要不要走压缩。
  *
  * 总开关（`contextCompaction`）是总闸：关了就谁也不压。总闸开着时，再按作用范围
- * （`compactionScope`）决定主代理与子代理各压不压：`all` 都压、`main` 只压主代理、
- * `subagent` 只压子代理。主代理与子代理靠会话头的 `origin` 分辨（子代理为 `'subagent'`）。
+ * （`compactionScope`）决定主会话与非主会话各压不压：`all` 都压、`main` 只压主会话、
+ * `subagent` 只压非主会话。
+ *
+ * **非主会话的判据**（平台 `SessionOrigin` 三个值，见 `types.ts`）：`subagent` 是子代理，
+ * `side` 是从另一个会话 fork 的侧会话——两者都不该按主会话算；`rewind` 是「撤销消息后
+ * 取代源会话」的子会话，平台把它当普通会话列出与使用，所以与缺省一样按主会话算。
  *
  * @param config - 当前配置。
  * @param session - 提供会话头的会话。
@@ -154,9 +158,10 @@ export function shouldCompactSession(config: Required<HardenConfig>, session: Se
     if (config.contextCompaction !== true) return false
 
     const scope = config.compactionScope
-    const isSubagent = session.header?.origin === 'subagent'
+    const origin = session.header?.origin
+    const 是否非主会话 = origin === 'subagent' || origin === 'side'
 
-    if (isSubagent) return scope === 'all' || scope === 'subagent'
+    if (是否非主会话) return scope === 'all' || scope === 'subagent'
 
     return scope === 'all' || scope === 'main'
 }
