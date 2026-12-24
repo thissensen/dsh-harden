@@ -57,13 +57,6 @@ export interface HardenConfig {
     subagentAggregation?: boolean
     /** 规则「突破 PTC 120 秒限制」的开关。默认 false（见 config.ts 的 DEFAULT_PTC_BREAK_LIMIT）。 */
     ptcBreakLimit?: boolean
-    /**
-     * 模块九「旧认证 cookie 自动清理」的开关。默认 true（见 config.ts 的 DEFAULT_AUTH_COOKIE_SWEEP）。
-     *
-     * 管的是「页面加载时自动清掉本机旧 `dsh-auth-*`」这一条：关掉后清理端点一律空操作，
-     * 已签发的一堆死 cookie 会一路攒到请求头撑爆 Node 上限。
-     */
-    authCookieSweep?: boolean
 }
 
 /** settings 服务里本插件用到的部分。 */
@@ -263,8 +256,6 @@ export interface AgentLike {
     steer(message: unknown): void
     /** agent 的选项；压缩的摘要调用用它做 provider/model 的兜底来源。 */
     readonly options?: { readonly provider?: string; readonly model?: string }
-    /** 模型选择读取面。平台 `Agent.model` 必供；这里声明成可选，免得每处测试桩都补一个字段。 */
-    readonly model?: { current(): { readonly provider: string; readonly model: string } | undefined }
 }
 
 // ── 事件载荷（agent/turn-stopping）─────────────────────────────────────────
@@ -283,7 +274,7 @@ export interface TurnStoppingPayload {
     readonly signal?: unknown
 }
 
-// ── 事件载荷（agent/request-error）────────────────────────────────────────
+// ── 事件载荷（agent/request-finish）────────────────────────────────────────
 
 /**
  * 平台归一化后的模型请求失败事实（只声明本插件读到的字段）。
@@ -297,23 +288,47 @@ export interface LlmFailureLike {
     readonly status?: number
 }
 
-/** `agent/request-error` 的载荷。 */
-export interface RequestErrorPayload {
-    readonly agent: AgentLike
-    readonly turn: number
-    readonly step: number
-    readonly provider: string
-    readonly failure: LlmFailureLike
-    readonly signal?: unknown
+/**
+ * 一次模型请求尝试的收尾原因（只声明本项目读到的字段）。
+ *
+ * 只有 `error` 与 `aborted` 两个分支带 `failure`；`stop` / `tool-calls` / `max-tokens` 没有。
+ * 平台的 FinishReason 是合并可扩展联合、适配器可能新增 kind ⇒ 写 `string`，判定只认这两个。
+ */
+export interface FinishReasonLike {
+    readonly kind: string
+    readonly failure?: LlmFailureLike
 }
 
 /**
- * `agent/request-error` 监听器能返回的动作。
+ * `agent/request-finish` 的载荷（只声明本项目读到的字段）。
  *
- * 平台只认 `{ kind: 'retry' }`（整次请求重跑）与 `undefined`（不接管，失败终止）。
- * 平台没有「断点续写」能力，故没有第三种动作可选。
+ * 这个事件对每次走完流的尝试都派发（含成功），失败事实在 `reason.failure`。
  */
-export type RequestErrorAction = { readonly kind: 'retry' } | undefined
+export interface RequestFinishPayload {
+    /** 发起这次请求的 agent。 */
+    readonly agent: AgentLike
+    /** 这次尝试所在的回合。 */
+    readonly turn: number
+    /** 这次尝试所在的步。 */
+    readonly step: number
+    /** 这次请求实际发出的调用配置（与本次 `request/header` 一致）。 */
+    readonly config: { readonly provider: string; readonly model?: string }
+    /** 收尾原因；失败事实只在 `error` / `aborted` 两个分支的 `failure` 里。 */
+    readonly reason: FinishReasonLike
+    /** 这次请求的适配器重试策略；`mode: 'always'` 表示官方自己无上限重试。 */
+    readonly retryPolicy?: { readonly mode?: string }
+    /** 回合的中止信号。平台必带；声明成可选是让测试桩不必每处补。 */
+    readonly signal?: AbortSignal
+}
+
+/**
+ * `agent/request-finish` 监听器能返回的动作。
+ *
+ * 返回 `{ kind: 'retry' }` = 让 loop 丢弃这次尝试、重发本步请求；`undefined` = 不接管。
+ * H3 只接失败尝试，而失败尝试在监听器运行前已由 loop 落 `assistant/attempt`，所以不需要
+ * `beforeResend`（它只给未失败尝试补顺序）。不接管时原样返回官方决定，别吞它带的 `beforeResend`。
+ */
+export type RequestFinishAction = { readonly kind: 'retry'; readonly beforeResend?: () => Promise<void> } | undefined
 
 // ── 规则「子代理通知聚合」用到的平台面 ──────────────────────────────────────
 
@@ -409,9 +424,15 @@ export interface 会话查询面 {
  * 形状照平台公开面：`kind: 'prefix'` 表示 `path` 是前缀（其下所有路径都进同一个 handler）。
  */
 export interface WebServerService {
+    /**
+     * 注册一条路由，返回删掉这条路由的删除器。
+     *
+     * **平台只入表、不自动挂 effect**：调用方必须把返回的删除器交给 `ctx.effect`，否则插件 reload /
+     * 服务重启让注册重跑时，旧路由还在表里，重挂会撞 `webserver: duplicate prefix route`。
+     */
     register(opts: {
         kind: string
         path: string
         handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
-    }): void
+    }): () => void
 }

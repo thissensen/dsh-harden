@@ -33,8 +33,10 @@ In one sentence: **an explicit failure is fine; a silent stop is not.**
 
 ## Compatibility
 
-- **DSH `0.3.0-rc.1` or newer only**: builds and tests pass on `dsh@0.3.0-rc.1`; do not install it on an older platform.
-- **No dual-track "use it if present, silently fall back if not"**: this release calls platform interfaces that only exist in 0.3.0, so on an older platform it is flagged incompatible and disabled — the plugin does not probe the platform version and has no fallback path.
+- **DSH `0.4.0` line only**: the platform must be at least `0.4.0-alpha.1` (builds and tests pass on `dsh@0.4.0-alpha.1`); do not install it on an older platform.
+- **Not usable on the desktop app yet**: the runtime embedded in the desktop app is still `0.3.0-rc.4`, below the threshold above — on the desktop app it is flagged incompatible and disabled outright (the whole plugin row is switched off). It can only be used once the desktop app moves to the 0.4.0 line; until then, keep using `0.1.3`.
+- **Older platforms stay on `0.1.3`**: platforms on the 0.3.0 line keep using `0.1.3` from npm; even older lines keep whatever older version they already use.
+- **No dual-track "use it if present, silently fall back if not"**: this release calls platform interfaces that only exist in the 0.4.0 line, so on an older platform it is flagged incompatible and disabled — the plugin does not probe the platform version and has no fallback path.
 
 ## Features
 
@@ -47,7 +49,6 @@ In one sentence: **an explicit failure is fine; a silent stop is not.**
 - **Aggregate subagent notices** — when several subagents finish in parallel, their completion notices are held back and delivered together as one message once every subagent is done, instead of waking the model one by one. Off by default.
 - **Automatic repair for broken subagent sessions** — fixes the case where a session suddenly refuses to open while subagents are running. The plugin corrects non-conforming retry events before they are stored; a light note appears at the end of the turn when a correction happens. Corrections are also recorded in the session log, so the note **still shows after a restart**. It is **always on and has no toggle**.
 - **Lift the PTC program budget** — a settings toggle raises the default program budget of PTC-mode `run_code` programs from the platform's 120 seconds to the timer ceiling (about 24.8 days); turning it off or unloading the plugin restores the default. It applies to the main agent and subagents alike. **Off by default**: with a budget that large, a runaway program will not stop by itself.
-- **Automatic cleanup of old auth cookies** — the desktop app adds one more auth cookie on every launch, and once they pile up past the browser's request-header limit the page stops loading. Every time the UI opens, the plugin deletes the cookies on the same address that do not belong to the current page and keeps only that one. **On by default**; another DSH instance open at the same time (the web version, for example) gets signed out because its cookie is deleted, so it needs its launch link reopened. Thresholds and the addresses it applies to are in the settings table below.
 
 ## Problem screenshots
 
@@ -140,7 +141,6 @@ The settings page lives under the "DSH Optimize" section and carries these cards
 | **Aggregate subagent notices** | Toggle, **off by default**. When several subagents finish in parallel, their completion notices are held back and delivered together as one message once every subagent is done, instead of waking the model one by one. |
 | **Automatic repair for broken subagent sessions** | **No toggle — always on.** When the platform is about to store a non-conforming retry event, the plugin corrects it before it is written, so the session never becomes unopenable. A light note appears at the end of the turn when a correction happens; corrections are recorded in the session log, so it **still shows after a restart**. |
 | **Repair corrupted sessions** | Scan button. Scans every session log and repairs the known kinds of corruption, so a history that refuses to open becomes usable again. |
-| **Automatic cleanup of old auth cookies** | Toggle, **on by default**. Every time the UI opens, if this address carries more than 20 auth cookies, the old ones are deleted and only the current page's one is kept; below 20 it does nothing. **Another DSH instance open at the same time (the web version, for example) gets signed out because its cookie is deleted — reopen its launch link.** With this switch off, the desktop app collects one more cookie per launch, and once there are about 68 of them the browser request header exceeds its limit and the page stops loading. It only applies on local addresses such as `127.0.0.1` and `localhost`; elsewhere the card shows "Not active in this environment". |
 
 The header also carries a **"Check for updates"** button: it goes through the plugin's own host endpoint, which queries npm for the latest version (the result is cached for 5 minutes). When a newer version exists the button shows the version number right away and opens the npm page when clicked; when offline or behind a proxy it shows "Update check failed; click to retry".
 
@@ -158,7 +158,7 @@ pnpm test                      # vitest, all tests in tests/ must pass
 
 ## Design
 
-- **Public platform events only.** Rules H1 (failed tool call) and H2 (turn without a reply) hang on the serial `agent/turn-stopping` hook: as the turn is about to close it reads the last step's text, and on a hit calls `agent.steer()` to re-inject guidance. Rule H3 (network interruption) hangs on the waterfall `agent/request-error`: it first `await next()` so the official retry decides, and only steps in after that gives up.
+- **Public platform events only.** Rules H1 (failed tool call) and H2 (turn without a reply) hang on the serial `agent/turn-stopping` hook: as the turn is about to close it reads the last step's text, and on a hit calls `agent.steer()` to re-inject guidance. Rule H3 (network interruption) hangs on the waterfall `agent/request-finish`: this hook fires for every attempt that finishes its stream (successful ones included), and the plugin first `await next()` so the official retry decides; only when the attempt actually failed (`error` / `aborted`), the turn was not cancelled, and the request's retry policy is not `always` mode (in which the official side itself retries without limit) does it step in as a fallback after the official retry gives up.
 - **Unbounded guard rules.** A hit injects a correction note with no cap; a single counter is kept for logging only.
 - **Absent means do not interfere.** Unreadable configuration falls back to defaults; the plugin mounts without optional services.
 - **Your config stays yours.** Switches live in the platform `settings` — the plugin never writes `settings.yaml` / `cordis.patch.yml`, and it patches no `@deepseek-ai/*` package.

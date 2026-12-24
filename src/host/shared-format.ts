@@ -22,15 +22,6 @@ export const TOOL_FAILURE_PREFIXES_MAX_LENGTH = 2000
 export const COMPACTION_INSTRUCTION_MAX_LENGTH = 10000
 /** 兜底重试次数的权威默认值（host 的 schema 默认与面板回落值共用，别再各写一份）。 */
 export const DEFAULT_NETWORK_RETRY_COUNT = 5
-/**
- * 浏览器认证 cookie 的清理门槛：`Cookie` 头里 `dsh-auth-*` 的条数**严格大于**该值才动手。
- *
- * **为什么取 20。** 桌面端每次启动换端口，平台就多签发一条名字不同的认证 cookie；HTTP 下这些
- * cookie 不按端口隔离、全堆在同一个 `Cookie` 头里，约 68 条时撑爆 Node 默认 16 KB 的请求头上限、
- * 页面直接 431。20 条大约 4.5 KB，离上限还有三倍余量，动手够早；而清理请求本身也得靠页面先加载
- * 得起来——门槛定到 68 那种程度时，已经是连页面都打不开了。
- */
-export const AUTH_COOKIE_SWEEP_THRESHOLD = 20
 
 /** 阈值文本的两种写法：绝对 token 数，或占模型上下文窗口的比例。 */
 export type 压缩阈值 = { 绝对token数: number } | { 窗口比例: number }
@@ -157,10 +148,9 @@ export function 是否有更新版本(当前版本: string, 最新版本: string
 /**
  * 主机名是否是回环地址：`localhost`、`[::1]` 或 `127.x.x.x`。
  *
- * **给两半共用**：host 侧判当前请求的 Host 头，client 侧判当前页面地址。判据从 `api.ts` 的
- * `isLoopbackHostname` 原样搬来，行为逐字等价——`[::1]` 之所以带方括号，是因为 `URL.hostname`
- * 对 IPv6 回的就是带方括号的形态（`http://[::1]:8899` 的 hostname 是 `[::1]`）；裸 `::1` 从来
- * 没进过这道判据，这里也就不认。
+ * **只给 host 侧的读围栏用**：判当前请求的 Host 头是不是本机地址。`[::1]` 之所以带方括号，
+ * 是因为 `URL.hostname` 对 IPv6 回的就是带方括号的形态（`http://[::1]:8899` 的 hostname 是
+ * `[::1]`）；裸 `::1` 从来没进过这道判据，这里也就不认。
  *
  * @param hostname - `URL` 的 hostname（只有主机名，不带端口）。
  * @returns 是回环地址时返回 true。

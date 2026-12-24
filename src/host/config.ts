@@ -2,7 +2,7 @@
  * 插件的配置 schema。
  *
  * 全部配置项都在这里：看护规则 H1~H3（开关、失败提示前缀、兜底重试次数与失败特征）、上下文自动压缩
- * （范围 / 阈值 / 指令）、子代理通知聚合、突破 PTC 预算、后台任务工具、旧认证 cookie 清理。
+ * （范围 / 阈值 / 指令）、子代理通知聚合、突破 PTC 预算、后台任务工具。
  *
  * **字段全部标 `.volatile()`**（与 dsh-agent-studio 同纪律，2026-09-24 源码核实）：
  * 平台只把 schema 里标了 volatile 的字段投影成可编辑表单，写入时也只接受
@@ -126,15 +126,6 @@ export const DEFAULT_SUBAGENT_AGGREGATION = false
  */
 export const DEFAULT_PTC_BREAK_LIMIT = false
 
-/**
- * 默认值：模块九「旧认证 cookie 自动清理」的开关。
- *
- * 默认**开**——它是止损开关，不是增值功能：平台每次启动换端口就多签发一条永不复用的
- * `dsh-auth-*` cookie（HTTP 下 cookie 不按端口隔离），不清理就会攒到请求头撑爆 Node
- * 16 KB 上限、页面 431 打不开。用户可以在设置页把它关掉；关了之后清理端点一律空操作。
- */
-export const DEFAULT_AUTH_COOKIE_SWEEP = true
-
 /** 平台按这个名字认配置 schema（`Config = { … }` 是平台侧的约定名）。 */
 export const Config = z.object({
     toolFailureGuard: z.boolean().default(DEFAULT_TOOL_FAILURE_GUARD).volatile(),
@@ -149,7 +140,6 @@ export const Config = z.object({
     compactionInstruction: z.string().default(DEFAULT_COMPACTION_INSTRUCTION).volatile(),
     subagentAggregation: z.boolean().default(DEFAULT_SUBAGENT_AGGREGATION).volatile(),
     ptcBreakLimit: z.boolean().default(DEFAULT_PTC_BREAK_LIMIT).volatile(),
-    authCookieSweep: z.boolean().default(DEFAULT_AUTH_COOKIE_SWEEP).volatile(),
 })
 
 /**
@@ -178,7 +168,6 @@ export function readConfig(raw: unknown): Required<HardenConfig> {
         compactionInstruction: unwrapField(obj.compactionInstruction, DEFAULT_COMPACTION_INSTRUCTION, 'string'),
         subagentAggregation: unwrapField(obj.subagentAggregation, DEFAULT_SUBAGENT_AGGREGATION, 'boolean'),
         ptcBreakLimit: unwrapField(obj.ptcBreakLimit, DEFAULT_PTC_BREAK_LIMIT, 'boolean'),
-        authCookieSweep: unwrapField(obj.authCookieSweep, DEFAULT_AUTH_COOKIE_SWEEP, 'boolean'),
     }
 }
 
@@ -197,7 +186,6 @@ export function defaultConfig(): Required<HardenConfig> {
         compactionInstruction: DEFAULT_COMPACTION_INSTRUCTION,
         subagentAggregation: DEFAULT_SUBAGENT_AGGREGATION,
         ptcBreakLimit: DEFAULT_PTC_BREAK_LIMIT,
-        authCookieSweep: DEFAULT_AUTH_COOKIE_SWEEP,
     }
 }
 

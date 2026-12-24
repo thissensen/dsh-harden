@@ -4,7 +4,8 @@
  * 被测对象是 `src/host/compaction.ts`：两个导出纯函数——`shouldCompactSession()` 决定总开关
  * 与压缩范围下主代理 / 子代理各压不压，`换算阈值Token数()` 把阈值换算成本次判定用的 token 数
  * （比例要乘窗口，绝对写法要被窗口的 90% 夹住）；以及经 `mountContextCompaction()` 挂上的
- * `agent/pre-step` 整条链：区间选择、摘要调用与**压缩事务的四事件契约**（成功写全四类事件；
+ * `agent/pre-step` 整条链：区间选择、摘要调用（流里报了 token 用量才写进 `compaction/summary`，
+ * 没报就没有这个键）与**压缩事务的四事件契约**（成功写全四类事件；
  * `start` 拿不到 seq 与中途抛错这两条出口都补写带 `error` 的 `compaction/end` 释放锁）。
  * 阈值文本的解析（`1M` / `200K` / `100000` / `60%`）随实现住在 `tests/shared-format.test.ts`
  * ——口径只有一份，测试也只有一份。
@@ -21,6 +22,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
+import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import { mountContextCompaction, shouldCompactSession, 换算阈值Token数 } from '../src/host/compaction.js'
 import type {
     AgentRegistryService,
@@ -54,7 +56,6 @@ function 造配置(contextCompaction: boolean, compactionScope: CompactionScope)
         compactionInstruction: '',
         subagentAggregation: false,
         ptcBreakLimit: false,
-        authCookieSweep: true,
     }
 }
 
@@ -133,14 +134,30 @@ interface 压缩现场 {
 }
 
 /**
+ * 摘要流上报的一份 token 用量。
+ *
+ * 字段照平台 `dsh-llm` 的 `TokenUsage`：计数互不重叠（`inputTokens` 只是未命中缓存的输入，
+ * 缓存两项另计），`totalTokens` 与缓存 / 推理三项可选。六项全给，钉住透传是逐字段原样带走。
+ */
+const 摘要用量样本: TokenUsage = {
+    inputTokens: 1200,
+    outputTokens: 180,
+    totalTokens: 2052,
+    cacheReadTokens: 640,
+    cacheWriteTokens: 32,
+    reasoningTokens: 96,
+}
+
+/**
  * 挂一遍压缩规则，并跑掉 `['llm', 'tokenMeter', 'agents']` 那条 inject 回调。
  *
  * 会话桩由用例自己造（只有 start 是否可读、摘要估计值不同），这里只造平台服务面：6 个节点各
  * 100 精算 / 200 heuristic（精算合计 1000）、窗口 200000、当前有打开的回合。
  *
  * @param 摘要估计token数 - `estimateMessage` 的返回值；给一个大数就撞「摘要不比被遮蔽区间小」。
+ * @param 摘要用量 - 摘要流上报的 token 用量；不给就代表适配器没报（流里没有 `usage` chunk）。
  */
-function 挂上压缩(摘要估计token数: number): 压缩现场 {
+function 挂上压缩(摘要估计token数: number, 摘要用量?: TokenUsage): 压缩现场 {
     const 监听组 = new Map<string, 监听器>()
     const 注入记录组: 注入记录[] = []
     const 日志行组: string[] = []
@@ -190,6 +207,8 @@ function 挂上压缩(摘要估计token数: number): 压缩现场 {
         async *stream(options: unknown) {
             模型请求组.push(options)
             yield { type: 'text-delta', index: 0, text: '前情摘要' }
+            // 平台约定：适配器在终止的 finish 之前发 usage chunk（形状 `{ type: 'usage', usage }`），之后不再发。
+            if (摘要用量 !== undefined) yield { type: 'usage', usage: 摘要用量 }
             yield { type: 'finish', reason: { kind: 'stop' } }
         },
     }
@@ -213,6 +232,19 @@ async function 走一步(现场: 压缩现场, 会话: SessionLike): Promise<unk
         { agent: { session: 会话, steer: (): void => {} }, signal: undefined },
         async () => '下游决定',
     )
+}
+
+/**
+ * 从事务写下的事件里取出 `compaction/summary` 的 data。
+ *
+ * @param 追加记录组 - 会话桩收下的 append 记录。
+ * @returns 摘要事件的 data。
+ */
+function 取摘要数据(追加记录组: 追加记录[]): Record<string, unknown> {
+    const 摘要记录 = 追加记录组.find((记录) => 记录.type === 'compaction/summary')
+    if (摘要记录 === undefined) throw Error('事务没有写 compaction/summary 事件')
+
+    return 摘要记录.data as Record<string, unknown>
 }
 
 describe('shouldCompactSession（总开关与压缩范围）', () => {
@@ -388,6 +420,22 @@ describe('mountContextCompaction + 压缩事务（四事件契约与锁释放）
             sessionId: 'session-1',
             purpose: 'compaction',
         })
+    })
+
+    it('摘要流带 usage ⇒ compaction/summary 写出 usage', async () => {
+        const 现场 = 挂上压缩(10, 摘要用量样本)
+        const { 会话, 追加记录组 } = 造事务会话()
+
+        expect(await 走一步(现场, 会话)).toBe('下游决定')
+        expect(取摘要数据(追加记录组).usage).toEqual(摘要用量样本)
+    })
+
+    it('摘要流没报 usage ⇒ summary 上没有 usage 键', async () => {
+        const 现场 = 挂上压缩(10)
+        const { 会话, 追加记录组 } = 造事务会话()
+
+        expect(await 走一步(现场, 会话)).toBe('下游决定')
+        expect(Object.hasOwn(取摘要数据(追加记录组), 'usage')).toBe(false)
     })
 
     it('start 拿不到 seq：补写一条带 error 的 compaction/end，会话不被永久锁死', async () => {

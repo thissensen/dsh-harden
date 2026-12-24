@@ -902,6 +902,48 @@ describe('scanSessionFiles', () => {
             await rm(目录, { recursive: true, force: true })
         }
     })
+
+    it('跳过 ~deleting- 删除残留目录', async () => {
+        const 目录 = await mkdtemp(join(tmpdir(), 'harden-scan-'))
+        try {
+            const 正常会话目录 = join(目录, '工作区编码', '会话甲')
+            // 平台删会话先把目录 rename 成 `<目录>~deleting-<hex>` 再递归删，删失败时残留目录里还留着会话文件。
+            const 残留目录 = join(目录, '工作区编码', '会话甲~deleting-9f3a1c2b4d5e')
+            await mkdir(正常会话目录, { recursive: true })
+            await mkdir(残留目录, { recursive: true })
+            await writeFile(join(正常会话目录, 'session.v4.jsonl.zstd'), 编码会话文件([{ type: 'session', id: '正常会话' }]))
+            await writeFile(join(残留目录, 'session.v4.jsonl.zstd'), 编码会话文件([{ type: 'session', id: '待删会话' }]))
+
+            const 文件组 = await scanSessionFiles(目录)
+
+            expect(文件组).toEqual([join(正常会话目录, 'session.v4.jsonl.zstd')])
+        } finally {
+            await rm(目录, { recursive: true, force: true })
+        }
+    })
+
+    it('正常嵌套目录照收（过滤没写宽）', async () => {
+        const 目录 = await mkdtemp(join(tmpdir(), 'harden-scan-'))
+        try {
+            const 深层会话目录 = join(目录, '工作区编码', '会话组', '会话丙')
+            // 平台 encodeSegment 把不安全字符转写成 `~XXXX`：正常会话目录名可以带 `~`，同样不能被过滤掉。
+            const 带转义符目录 = join(目录, '工作区编码', '会话~007E甲')
+            await mkdir(深层会话目录, { recursive: true })
+            await mkdir(带转义符目录, { recursive: true })
+            await writeFile(join(深层会话目录, 'session.v4.jsonl.zstd'), 编码会话文件([{ type: 'session', id: 's1' }]))
+            await writeFile(join(带转义符目录, 'session.v4.jsonl.zstd'), 编码会话文件([{ type: 'session', id: 's2' }]))
+
+            const 文件组 = await scanSessionFiles(目录)
+
+            const 期望组 = [
+                join(带转义符目录, 'session.v4.jsonl.zstd'),
+                join(深层会话目录, 'session.v4.jsonl.zstd'),
+            ]
+            expect([...文件组].sort()).toEqual([...期望组].sort())
+        } finally {
+            await rm(目录, { recursive: true, force: true })
+        }
+    })
 })
 
 

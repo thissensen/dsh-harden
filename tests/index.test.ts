@@ -19,10 +19,9 @@ import { PTC_BUDGET_MAX_MS } from '../src/host/ptc-budget.js'
 import type {
     AgentLike,
     Ctx,
-    LlmFailureLike,
     MessageBlock,
-    RequestErrorAction,
-    RequestErrorPayload,
+    RequestFinishAction,
+    RequestFinishPayload,
     SessionEventLike,
     SessionLike,
 } from '../src/host/types.js'
@@ -117,7 +116,7 @@ function 造配置(字段组: Record<string, unknown>): unknown {
 /** 挂载后取到的监听器与日志行。 */
 interface 已挂载 {
     readonly 收尾监听器: 监听器
-    readonly 报错监听器: 监听器
+    readonly 请求收尾监听器: 监听器
     /** `session/event` 的监听器：用例靠它主动喂 `assistant/message` 事件。 */
     readonly 会话事件监听器: 监听器
     /** 插件写下的日志行。 */
@@ -131,15 +130,10 @@ function 挂载(配置字段组: Record<string, unknown>): 已挂载 {
 
     return {
         收尾监听器: 宿主.监听组.get('agent/turn-stopping') as 监听器,
-        报错监听器: 宿主.监听组.get('agent/request-error') as 监听器,
+        请求收尾监听器: 宿主.监听组.get('agent/request-finish') as 监听器,
         会话事件监听器: 宿主.监听组.get('session/event') as 监听器,
         日志行组: 宿主.日志行组,
     }
-}
-
-/** H3 用例可切的模型选择：`agent.model.current()` 现读它（「换模型 = 换链」靠它）。 */
-interface 模型选择桩 {
-    模型名: string
 }
 
 /** 假代理：会话写入与 steer 都记账；`session` 就是回合消息记忆的键。 */
@@ -151,7 +145,7 @@ interface 假代理 {
 }
 
 /** 造 agent 桩；会话只提供写事件这一个面（记忆由 `session/event` 监听器喂）。 */
-function 造代理(模型选择: 模型选择桩 = { 模型名: 'deepseek-v4' }): 假代理 {
+function 造代理(): 假代理 {
     const 引导组: unknown[] = []
     const 追加记录组: { type: string; data: unknown }[] = []
 
@@ -167,7 +161,6 @@ function 造代理(模型选择: 模型选择桩 = { 模型名: 'deepseek-v4' })
         steer: (message: unknown): void => {
             引导组.push(message)
         },
-        model: { current: () => ({ provider: 'xkiro', model: 模型选择.模型名 }) },
     }
 
     return { agent, session, 引导组, 追加记录组 }
@@ -188,13 +181,24 @@ function 造正文块(text: string): MessageBlock {
     return { type: 'text', text }
 }
 
-/** 构造一条 agent/request-error 载荷（H3 用例共用，只有失败事实不同）。 */
-function 造失败载荷(agent: AgentLike, failure: LlmFailureLike): RequestErrorPayload {
-    return { agent, turn: TURN, step: STEP, provider: 'xkiro', failure }
+/**
+ * 构造一条 agent/request-finish 载荷（H3 用例共用）。
+ *
+ * 默认是一次 `error` 收尾的失败尝试（provider xkiro、模型 deepseek-v4）；用例按需覆盖字段。
+ */
+function 造请求收尾载荷(agent: AgentLike, 覆盖: Partial<RequestFinishPayload> = {}): RequestFinishPayload {
+    return {
+        agent,
+        turn: TURN,
+        step: STEP,
+        config: { provider: 'xkiro', model: 'deepseek-v4' },
+        reason: { kind: 'error', failure: { code: 'SERVER' } },
+        ...覆盖,
+    }
 }
 
 /** 官方重试监听器放弃时的决定：undefined = 不接管，失败终止。 */
-async function 官方放弃(): Promise<RequestErrorAction> {
+async function 官方放弃(): Promise<RequestFinishAction> {
     return undefined
 }
 
@@ -379,67 +383,65 @@ describe('agent/turn-stopping：读记忆判定 H1 与 H2', () => {
     })
 })
 
-describe('agent/request-error：H3 的顺序与名额', () => {
+describe('agent/request-finish：H3 的顺序与名额', () => {
     it('官方已决定重试：原样返回官方的决定，不写会话', async () => {
-        const { 报错监听器 } = 挂载({ networkRetryCount: 5 })
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 5 })
         const { agent, 追加记录组 } = 造代理()
-        const 官方决定: RequestErrorAction = { kind: 'retry' }
+        const 官方决定: RequestFinishAction = {
+            kind: 'retry',
+            beforeResend: async (): Promise<void> => {},
+        }
 
-        const 结果 = await 报错监听器(
-            造失败载荷(agent, { code: 'SERVER' }),
-            async () => 官方决定,
-        )
+        const 结果 = await 请求收尾监听器(造请求收尾载荷(agent), async () => 官方决定)
 
         expect(结果).toBe(官方决定)
         expect(追加记录组).toHaveLength(0)
     })
 
     it('名额用尽后放行，重试事件只在第一次写', async () => {
-        const { 报错监听器 } = 挂载({ networkRetryCount: 1 })
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 1 })
         const { agent, 追加记录组 } = 造代理()
-        const 载荷 = 造失败载荷(agent, { code: 'SERVER' })
+        const 载荷 = 造请求收尾载荷(agent)
 
-        const 首次 = await 报错监听器(载荷, 官方放弃)
+        const 首次 = await 请求收尾监听器(载荷, 官方放弃)
 
         expect(首次).toEqual({ kind: 'retry' })
         expect(追加记录组.map((记录) => 记录.type)).toEqual(['llm/retry', 'llm/retry-started'])
 
-        const 第二次 = await 报错监听器(载荷, 官方放弃)
+        const 第二次 = await 请求收尾监听器(载荷, 官方放弃)
 
         expect(第二次).toBeUndefined()
         expect(追加记录组).toHaveLength(2)
     })
 
     it('networkRetryCount 为 0 时不兜底', async () => {
-        const { 报错监听器 } = 挂载({ networkRetryCount: 0 })
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 0 })
         const { agent, 追加记录组 } = 造代理()
 
-        const 结果 = await 报错监听器(造失败载荷(agent, { code: 'SERVER' }), 官方放弃)
+        const 结果 = await 请求收尾监听器(造请求收尾载荷(agent), 官方放弃)
 
         expect(结果).toBeUndefined()
         expect(追加记录组).toHaveLength(0)
     })
 
     it('失败特征不在清单里时不兜底', async () => {
-        const { 报错监听器 } = 挂载({ networkRetryCount: 5 })
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 5 })
         const { agent, 追加记录组 } = 造代理()
+        const 载荷 = 造请求收尾载荷(agent, { reason: { kind: 'error', failure: { code: 'AUTH' } } })
 
-        const 结果 = await 报错监听器(造失败载荷(agent, { code: 'AUTH' }), 官方放弃)
+        const 结果 = await 请求收尾监听器(载荷, 官方放弃)
 
         expect(结果).toBeUndefined()
         expect(追加记录组).toHaveLength(0)
     })
 
     it('先等官方决定，官方认输后才写自己的重试事件（硬规则 8.6）', async () => {
-        const { 报错监听器 } = 挂载({ networkRetryCount: 5 })
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 5 })
         const { agent, 追加记录组 } = 造代理()
-        const 官方决定: RequestErrorAction = { kind: 'retry' }
-        const 决定延迟 = Promise.withResolvers<RequestErrorAction>()
+        const 官方决定: RequestFinishAction = { kind: 'retry' }
+        const 决定延迟 = Promise.withResolvers<RequestFinishAction>()
 
-        const 监听结果 = 报错监听器(
-            造失败载荷(agent, { code: 'SERVER' }),
-            () => 决定延迟.promise,
-        )
+        const 监听结果 = 请求收尾监听器(造请求收尾载荷(agent), () => 决定延迟.promise)
         await Promise.resolve()
 
         expect(追加记录组).toHaveLength(0)
@@ -451,24 +453,23 @@ describe('agent/request-error：H3 的顺序与名额', () => {
     })
 
     it('换模型 = 换链：新模型重新拿到名额', async () => {
-        const { 报错监听器 } = 挂载({ networkRetryCount: 1 })
-        const 模型选择: 模型选择桩 = { 模型名: 'a' }
-        const { agent } = 造代理(模型选择)
-        const 载荷 = 造失败载荷(agent, { code: 'SERVER' })
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 1 })
+        const { agent } = 造代理()
+        const 载荷 = 造请求收尾载荷(agent, { config: { provider: 'xkiro', model: 'a' } })
 
-        expect(await 报错监听器(载荷, 官方放弃)).toEqual({ kind: 'retry' })
+        expect(await 请求收尾监听器(载荷, 官方放弃)).toEqual({ kind: 'retry' })
 
         // 路由换了模型：平台那边是新 policy chain，名额必须从头来（否则同链序号与 retryId 全乱）。
-        模型选择.模型名 = 'b'
+        const 换模型载荷 = 造请求收尾载荷(agent, { config: { provider: 'xkiro', model: 'b' } })
 
-        expect(await 报错监听器(载荷, 官方放弃)).toEqual({ kind: 'retry' })
+        expect(await 请求收尾监听器(换模型载荷, 官方放弃)).toEqual({ kind: 'retry' })
     })
 
     it('写出的重试事件 policyKey 里带模型（平台链键没有 model，靠它换链）', async () => {
-        const { 报错监听器 } = 挂载({ networkRetryCount: 5 })
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 5 })
         const { agent, 追加记录组 } = 造代理()
 
-        await 报错监听器(造失败载荷(agent, { code: 'SERVER' }), 官方放弃)
+        await 请求收尾监听器(造请求收尾载荷(agent), 官方放弃)
 
         const 重试事件 = 追加记录组[0]
         expect(重试事件.type).toBe('llm/retry')
@@ -477,26 +478,20 @@ describe('agent/request-error：H3 的顺序与名额', () => {
     })
 
     it('取不到模型时记 "-"：不拿 provider 冒充，且都落在同一条链上', async () => {
-        const { 报错监听器 } = 挂载({ networkRetryCount: 1 })
-        const 追加记录组: { readonly type: string; readonly data: unknown }[] = []
-        const 会话: SessionLike = {
-            append: (type: string, data: unknown): void => {
-                追加记录组.push({ type, data })
-            },
-        }
-        // 平台 Agent.model 必供，插件声明成可选：取不到时日志与 policyKey 一律记 '-'。
-        const agent = { session: 会话, steer: (): void => {} } as unknown as AgentLike
-        const 载荷 = 造失败载荷(agent, { code: 'SERVER' })
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 1 })
+        const { agent, 追加记录组 } = 造代理()
+        // 载荷 config 不带 model 键：model 缺席时日志与 policyKey 一律记 '-'，不拿 provider 冒充。
+        const 载荷 = 造请求收尾载荷(agent, { config: { provider: 'xkiro' } })
 
-        expect(await 报错监听器(载荷, 官方放弃)).toEqual({ kind: 'retry' })
-        expect(await 报错监听器(载荷, 官方放弃)).toBeUndefined()
+        expect(await 请求收尾监听器(载荷, 官方放弃)).toEqual({ kind: 'retry' })
+        expect(await 请求收尾监听器(载荷, 官方放弃)).toBeUndefined()
 
         const 事件数据 = 追加记录组[0].data as { policyKey: string }
         expect(JSON.parse(事件数据.policyKey)).toEqual(['harden-fallback', '-'])
     })
 
     it('append 抛错时放行官方决定，名额不消耗：下一次同链仍写 retry=1', async () => {
-        const { 报错监听器, 日志行组 } = 挂载({ networkRetryCount: 2 })
+        const { 请求收尾监听器, 日志行组 } = 挂载({ networkRetryCount: 2 })
         const 追加记录组: { readonly type: string; readonly data: unknown }[] = []
         let 允许写入 = false
         const 会话: SessionLike = {
@@ -508,18 +503,128 @@ describe('agent/request-error：H3 的顺序与名额', () => {
             },
         }
         const agent = { session: 会话, steer: (): void => {} } as unknown as AgentLike
-        const 载荷 = 造失败载荷(agent, { code: 'SERVER' })
+        const 载荷 = 造请求收尾载荷(agent)
 
-        await expect(报错监听器(载荷, 官方放弃)).resolves.toBeUndefined()
+        await expect(请求收尾监听器(载荷, 官方放弃)).resolves.toBeUndefined()
         expect(追加记录组).toHaveLength(0)
         expect(日志行组.some((行) => 行.includes('规则 H3 判定异常，已放行'))).toBe(true)
 
         允许写入 = true
 
-        expect(await 报错监听器(载荷, 官方放弃)).toEqual({ kind: 'retry' })
+        expect(await 请求收尾监听器(载荷, 官方放弃)).toEqual({ kind: 'retry' })
         const 重试事件 = 追加记录组[0].data as { retry: number }
         expect(重试事件.retry).toBe(1)
         expect(追加记录组.map((记录) => 记录.type)).toEqual(['llm/retry', 'llm/retry-started'])
+    })
+})
+
+describe('agent/request-finish：H3 只接失败尝试', () => {
+    it('成功收尾 stop：不补重试，返回官方决定、不写会话', async () => {
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 5 })
+        const { agent, 追加记录组 } = 造代理()
+        const 载荷 = 造请求收尾载荷(agent, { reason: { kind: 'stop' } })
+
+        const 结果 = await 请求收尾监听器(载荷, 官方放弃)
+
+        expect(结果).toBeUndefined()
+        expect(追加记录组).toHaveLength(0)
+    })
+
+    it('成功收尾 tool-calls：不补重试，返回官方决定、不写会话', async () => {
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 5 })
+        const { agent, 追加记录组 } = 造代理()
+        const 载荷 = 造请求收尾载荷(agent, { reason: { kind: 'tool-calls' } })
+
+        const 结果 = await 请求收尾监听器(载荷, 官方放弃)
+
+        expect(结果).toBeUndefined()
+        expect(追加记录组).toHaveLength(0)
+    })
+
+    it('成功收尾 max-tokens：不补重试，返回官方决定、不写会话', async () => {
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 5 })
+        const { agent, 追加记录组 } = 造代理()
+        const 载荷 = 造请求收尾载荷(agent, { reason: { kind: 'max-tokens' } })
+
+        const 结果 = await 请求收尾监听器(载荷, 官方放弃)
+
+        expect(结果).toBeUndefined()
+        expect(追加记录组).toHaveLength(0)
+    })
+
+    it('未知的 reason kind：即使带 failure 也原样放行，不补重试', async () => {
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 5 })
+        const { agent, 追加记录组 } = 造代理()
+        // FinishReason 是合并可扩展联合，适配器可能新增 kind：只认 error / aborted 这两个失败分支。
+        const 载荷 = 造请求收尾载荷(agent, {
+            reason: { kind: 'adapter-custom', failure: { code: 'SERVER' } },
+        })
+
+        const 结果 = await 请求收尾监听器(载荷, 官方放弃)
+
+        expect(结果).toBeUndefined()
+        expect(追加记录组).toHaveLength(0)
+    })
+
+    it('reason 为 aborted 且回合信号未中止：照常兜底', async () => {
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 5 })
+        const { agent, 追加记录组 } = 造代理()
+        const 中止控制器 = new AbortController()
+        const 载荷 = 造请求收尾载荷(agent, {
+            reason: { kind: 'aborted', failure: { code: 'SERVER' } },
+            signal: 中止控制器.signal,
+        })
+
+        const 结果 = await 请求收尾监听器(载荷, 官方放弃)
+
+        expect(结果).toEqual({ kind: 'retry' })
+        expect(追加记录组.map((记录) => 记录.type)).toEqual(['llm/retry', 'llm/retry-started'])
+    })
+
+    it('已取消的回合不写事件、不耗名额：同坐标未中止的尝试仍从 retry=1 开始', async () => {
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 1 })
+        const { agent, 追加记录组 } = 造代理()
+        const 中止控制器 = new AbortController()
+        中止控制器.abort()
+        const 已中止载荷 = 造请求收尾载荷(agent, { signal: 中止控制器.signal })
+
+        expect(await 请求收尾监听器(已中止载荷, 官方放弃)).toBeUndefined()
+        expect(await 请求收尾监听器(已中止载荷, 官方放弃)).toBeUndefined()
+        expect(追加记录组).toHaveLength(0)
+
+        const 未中止载荷 = 造请求收尾载荷(agent, { signal: new AbortController().signal })
+
+        expect(await 请求收尾监听器(未中止载荷, 官方放弃)).toEqual({ kind: 'retry' })
+        const 重试事件 = 追加记录组[0].data as { retry: number }
+        expect(重试事件.retry).toBe(1)
+    })
+
+    it('retryPolicy 为 always 时让位官方：不写事件、不耗名额', async () => {
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 1 })
+        const { agent, 追加记录组 } = 造代理()
+        const 让位载荷 = 造请求收尾载荷(agent, { retryPolicy: { mode: 'always' } })
+
+        expect(await 请求收尾监听器(让位载荷, 官方放弃)).toBeUndefined()
+        expect(追加记录组).toHaveLength(0)
+
+        const 正常载荷 = 造请求收尾载荷(agent, { retryPolicy: { mode: 'normal' } })
+        expect(await 请求收尾监听器(正常载荷, 官方放弃)).toEqual({ kind: 'retry' })
+        const 重试事件 = 追加记录组[0].data as { retry: number }
+        expect(重试事件.retry).toBe(1)
+        expect(追加记录组.map((记录) => 记录.type)).toEqual(['llm/retry', 'llm/retry-started'])
+    })
+
+    it('写出的重试事件 provider 取自 payload.config.provider', async () => {
+        const { 请求收尾监听器 } = 挂载({ networkRetryCount: 5 })
+        const { agent, 追加记录组 } = 造代理()
+        const 载荷 = 造请求收尾载荷(agent, { config: { provider: 'openrouter', model: 'deepseek-v4' } })
+
+        await 请求收尾监听器(载荷, 官方放弃)
+
+        const 重试事件 = 追加记录组[0].data as { provider: string; turn: number; step: number }
+        expect(重试事件.provider).toBe('openrouter')
+        expect(重试事件.turn).toBe(TURN)
+        expect(重试事件.step).toBe(STEP)
     })
 })
 

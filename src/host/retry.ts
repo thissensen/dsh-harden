@@ -1,9 +1,11 @@
 /**
  * 规则 H3 —— 网络请求中断续跑（官方重试耗尽后的兜底）。
  *
- * **挂点与时机。** 平台 `dsh-llm-retry` 挂在同一个 `agent/request-error` 上，
- * 在它自己的重试次数**未耗尽**时直接返回 retry、**根本不调用下游**；只有它放弃
- * 时才 `next()` 到本插件。所以本插件天然只出现在「官方已经认输」这一刻。
+ * **挂点与时机。** 平台 `dsh-llm-retry` 挂在同一个 `agent/request-finish` 上，
+ * 在 normal 模式、它自己的重试次数**未耗尽**时直接返回 retry、**根本不调用下游**；
+ * 只有它放弃时才 `next()` 到本插件。所以本插件天然只出现在「官方已经认输」这一刻。
+ * 0.4 里官方在 code 不可重试 / Retry-After 超上限 / 无 retryPolicy 时也会调 `next()`；
+ * `always` 模式官方先调下游、本插件让位（见 `index.ts` 的 `considerRetry`）。
  *
  * **为什么值得再做一次。** 平台每个 provider 的 `retryPolicy.maxRetries` 是注册时
  * 固定的（真机实测：`xkiro` 只给 1 次），一次瞬态失败就可能直接判死。本插件在官方
@@ -82,7 +84,7 @@ function fallbackPolicyKey(model: string): string {
  * `delayMs` 填 0：官方模板把它显示成 `max(1, ceil(ms/1000))` 秒，即恒为 1s——
  * 我们确实没有等待，填 0 最如实。
  *
- * @param payload - `agent/request-error` 载荷里本插件要用的字段。
+ * @param payload - 链坐标 + 失败事实。
  * @param retryId - 本 policy chain 的重试 id（同链复用，由 `peekRetrySlot` 分配）。
  * @param retry - 这是第几次兜底重试（从 1 起）。
  * @param maxRetries - 兜底次数上限（界面显示成 `{retry}/{maxRetries}`）。

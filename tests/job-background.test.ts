@@ -41,9 +41,10 @@ interface 请求记录 {
 interface 任务记录 {
     kind: string
     label: string
+    description?: string
     owner?: string
     /** job hooks：平台 registry 会调 `run()`，用例自己调才能拿到 `done`。 */
-    run(): { done: Promise<{ status: string; detail?: string }> }
+    run(): { done: Promise<{ status: string; detail?: string; exitCode?: number }> }
 }
 
 /** `defineTool` 产物里本测试用到的面。 */
@@ -92,6 +93,13 @@ interface 假宿主 {
     派发设置更新(): void
 }
 
+/** 假进程的落定结果：给了就让假 `shell.execute` 回一个已落定的进程句柄。 */
+interface 假进程结果 {
+    status: 'completed' | 'killed'
+    exitCode: number | null
+    signal?: string | null
+}
+
 /** 造一次工具调用的执行环境。 */
 function 造执行环境(): 执行环境 {
     return {
@@ -108,8 +116,9 @@ function 造执行环境(): 执行环境 {
  * @param 启动错误 - 假 `shell.execute` 抛出的错误；不给就抛「不该被调用」的哨兵。
  * @param 收窄错误 - 假 `tools.restrict` 抛出的错误（验「监听器不抛」那条）。
  * @param 已有代理数 - 挂载**之前**就在注册表里的 agent 数（验「挂载即收窄」）。
+ * @param 进程结果 - 给了就让假 `shell.execute` 回一个已落定的进程句柄（终态用例用）；不给就按 `启动错误` 抛。
  */
-function 造宿主(是否启用: () => boolean, 启动错误?: Error, 收窄错误?: Error, 已有代理数 = 0): 假宿主 {
+function 造宿主(是否启用: () => boolean, 启动错误?: Error, 收窄错误?: Error, 已有代理数 = 0, 进程结果?: 假进程结果): 假宿主 {
     const 依赖记录组: (readonly string[])[] = []
     const 请求记录组: 请求记录[] = []
     const 任务记录组: 任务记录[] = []
@@ -128,8 +137,18 @@ function 造宿主(是否启用: () => boolean, 启动错误?: Error, 收窄错�
             请求记录组.push(request)
             return { ...request }
         },
-        execute: async (): Promise<never> => {
-            throw 启动错误 ?? new Error('本测试只验到 resolve 为止：shell.execute 不该被调用')
+        execute: async (): Promise<unknown> => {
+            if (进程结果 === undefined) {
+                throw 启动错误 ?? new Error('本测试只验到 resolve 为止：shell.execute 不该被调用')
+            }
+
+            return {
+                status: 进程结果.status,
+                exitCode: 进程结果.exitCode,
+                signal: 进程结果.signal ?? null,
+                done: Promise.resolve(),
+                kill: (): boolean => true,
+            }
         },
     }
 
@@ -344,16 +363,18 @@ describe('正常路径', () => {
         expect(宿主.依赖记录组[0]).toEqual(['shell', 'jobs', 'tools', 'agents'])
         expect(宿主.任务记录组[0].kind).toBe('job_background')
         expect(宿主.任务记录组[0].owner).toBe(代理ID)
-        expect(宿主.任务记录组[0].label).toBe('跑个命令')
+        expect(宿主.任务记录组[0].label).toBe('echo hi')
+        expect(宿主.任务记录组[0].description).toBe('跑个命令')
     })
 
-    it('没给 description 时 label 取 command 前 60 字', async () => {
+    it('没给 description 时 label 仍是命令原文（不截断）', async () => {
         const 宿主 = 造宿主(() => true)
         const 长命令 = 'x'.repeat(70)
 
         await 宿主.注册组[0].execute({ command: 长命令 }, 造执行环境())
 
-        expect(宿主.任务记录组[0].label).toBe(长命令.slice(0, 60))
+        expect(宿主.任务记录组[0].label).toBe(长命令)
+        expect(Object.hasOwn(宿主.任务记录组[0], 'description')).toBe(false)
     })
 
     it('spec 不带 outputLimitBytes（截断交给通知内联与读取两档边界）', async () => {
@@ -362,6 +383,62 @@ describe('正常路径', () => {
         await 宿主.注册组[0].execute({ command: 'echo hi' }, 造执行环境())
 
         expect(Object.hasOwn(宿主.任务记录组[0], 'outputLimitBytes')).toBe(false)
+    })
+
+    it('给了 description 时进 spec.description；不给时 spec 不带这个字段', async () => {
+        const 有描述 = 造宿主(() => true)
+        const 没描述 = 造宿主(() => true)
+
+        await 有描述.注册组[0].execute({ command: 'echo hi', description: '回显一行' }, 造执行环境())
+        await 没描述.注册组[0].execute({ command: 'echo hi' }, 造执行环境())
+
+        expect(有描述.任务记录组[0].description).toBe('回显一行')
+        expect(Object.hasOwn(没描述.任务记录组[0], 'description')).toBe(false)
+    })
+
+    it('给了 description 时 label 仍是命令原文，70 字以上的长命令不截断（对齐上游）', async () => {
+        const 宿主 = 造宿主(() => true)
+        const 长命令 = `echo ${'长参数'.repeat(30)}`
+
+        expect(长命令.length).toBeGreaterThan(70)
+        await 宿主.注册组[0].execute({ command: 长命令, description: '打印一长串参数' }, 造执行环境())
+
+        expect(宿主.任务记录组[0].label).toBe(长命令)
+        expect(宿主.任务记录组[0].description).toBe('打印一长串参数')
+    })
+})
+
+describe('后台进程的终态', () => {
+    it('completed 终态带 exitCode：非零退出仍是 completed，退出码同时进 detail', async () => {
+        const 宿主 = 造宿主(() => true, undefined, undefined, 0, { status: 'completed', exitCode: 3 })
+
+        await 宿主.注册组[0].execute({ command: 'exit 3' }, 造执行环境())
+        const 终态 = await 宿主.任务记录组[0].run().done
+
+        expect(终态.status).toBe('completed')
+        expect(终态.exitCode).toBe(3)
+        expect(终态.detail).toBe('exit code: 3')
+    })
+
+    it('进程的 exitCode 为 null 时终态 exitCode 记 0', async () => {
+        const 宿主 = 造宿主(() => true, undefined, undefined, 0, { status: 'completed', exitCode: null })
+
+        await 宿主.注册组[0].execute({ command: 'echo hi' }, 造执行环境())
+        const 终态 = await 宿主.任务记录组[0].run().done
+
+        expect(终态.exitCode).toBe(0)
+        expect(终态.detail).toBe('exit code: 0')
+    })
+
+    it('killed 终态不带 exitCode（只有 completed 分支带）', async () => {
+        const 宿主 = 造宿主(() => true, undefined, undefined, 0, { status: 'killed', exitCode: null, signal: 'SIGTERM' })
+
+        await 宿主.注册组[0].execute({ command: 'sleep 999' }, 造执行环境())
+        const 终态 = await 宿主.任务记录组[0].run().done
+
+        expect(终态.status).toBe('killed')
+        expect(终态.detail).toBe('signal: SIGTERM')
+        expect(Object.hasOwn(终态, 'exitCode')).toBe(false)
     })
 })
 

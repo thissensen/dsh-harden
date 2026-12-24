@@ -91,6 +91,12 @@ interface SummaryResult {
     readonly rawOutput: readonly SummaryBlock[]
     readonly provider: string
     readonly model: string
+    /**
+     * 摘要调用的 token 用量；适配器没报就没有这个键。
+     *
+     * 只原样透传给 `compaction/summary`、不解读里面任何字段，所以不引平台的 `TokenUsage` 类型。
+     */
+    readonly usage?: unknown
 }
 
 /** `agent/pre-step` 载荷里本项目用到的字段。 */
@@ -453,6 +459,7 @@ async function runCompactionTransaction(deps: TransactionDeps): Promise<void> {
             provider: summarized.provider,
             model: summarized.model,
             maxTokens: SUMMARY_MAX_TOKENS,
+            ...(summarized.usage === undefined ? {} : { usage: summarized.usage }),
         }) as { seq: number } | undefined
 
         const summarySeq = summaryEvent === undefined ? undefined : summaryEvent.seq
@@ -554,5 +561,8 @@ async function summarizeWithLlm(
         throw new Error('summarization produced no text summary content')
     }
 
-    return { summary, rawOutput, provider, model }
+    // 适配器没报用量时事件上就没有这个键：缺席即「没报」，不补零值。
+    const usage = assembler.usage
+
+    return { summary, rawOutput, provider, model, ...(usage === undefined ? {} : { usage }) }
 }

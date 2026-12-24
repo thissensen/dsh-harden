@@ -104,7 +104,6 @@ export const zh = {
     'api.compactionThresholdInvalid': 'compactionThreshold 必须是绝对 token 数（如 200K）或窗口比例（如 60%）的字符串',
     'api.compactionInstructionInvalid': 'compactionInstruction 必须是不超过 10000 字的字符串',
     'api.repairScanFailed': '扫描会话目录失败：{p1}',
-    'api.authCookieSweepNotBoolean': 'authCookieSweep 必须是布尔值',
     // 有意不设词条：host 的 api.versionCheckFailed 只会落到面板的 failed 态（「检查失败，点击重试」），
     // 错误原文按规格永不显示；补词条等于往字典里加一条不渲染的数据。
 
@@ -127,11 +126,6 @@ export const zh = {
     'rule.retryIntercept.forced': '常驻开启',
     'rule.retryIntercept.desc': '解决子代理运行过程中莫名的会话无法打开情况。',
     'rule.retryIntercept.help': '平台的校验只在读会话时做，写入路径上没有关卡；一旦坏数据落盘，整份会话就打不开。这一条在写入路径上补一道关卡，常驻开启、没有开关。修正发生时，会话回合尾部会显示一行浅色提示。',
-
-    'rule.authCookieSweep.title': '旧认证 cookie 自动清理',
-    'rule.authCookieSweep.desc': '每次打开界面时，清掉同一地址上攒下来的旧认证 cookie，只留当前这条',
-    'rule.authCookieSweep.help': '每次打开界面时，如果这个地址上的认证 cookie 超过 {p1} 条，就把旧的删掉、只留当前页面这一条；不到 {p1} 条什么都不做。注意：同时开着的另一个 DSH 实例（比如网页版）会因为它的 cookie 被删而掉线，需要重开启动链接。关掉这个开关后，桌面端每次启动都会重新攒一条，攒到约 68 条时浏览器请求头超出上限，页面直接打不开。只在 127.0.0.1、localhost 这类本机地址上生效。',
-    'rule.authCookieSweep.inactive': '当前环境不生效',
 
     'panel.settingsNotReady': '设置服务未就绪',
 
@@ -248,7 +242,6 @@ export const en: Record<CopyKey, string> = {
         'compactionThreshold must be a string holding an absolute token count (e.g. 200K) or a window share (e.g. 60%)',
     'api.compactionInstructionInvalid': 'compactionInstruction must be a string of at most 10000 characters',
     'api.repairScanFailed': 'Failed to scan the sessions directory: {p1}',
-    'api.authCookieSweepNotBoolean': 'authCookieSweep must be a boolean',
 
     'rule.backgroundJobTool.title': 'Background task tool',
     'rule.backgroundJobTool.desc': 'Creates a tool wired to pwsh, letting the model run long commands in the background without blocking the turn',
@@ -269,11 +262,6 @@ export const en: Record<CopyKey, string> = {
     'rule.retryIntercept.forced': 'Always on',
     'rule.retryIntercept.desc': 'Fixes the case where a session suddenly refuses to open while subagents are running.',
     'rule.retryIntercept.help': 'The platform validates retry chains only when reading a session; the write path has no gate. This rule adds one on the write path and is always on. A light note appears at the turn tail whenever a correction happens.',
-
-    'rule.authCookieSweep.title': 'Automatic cleanup of old auth cookies',
-    'rule.authCookieSweep.desc': 'Cleans up old auth cookies piled up on the same address every time the UI opens, keeping only the current one',
-    'rule.authCookieSweep.help': 'Every time the UI opens, if this address carries more than {p1} auth cookies, the plugin deletes the old ones and keeps only the one this page uses; below {p1} it does nothing. Note: another DSH instance that is open at the same time (the web version, for example) gets signed out because its cookie is deleted — reopen its launch link. With this switch off, the desktop app collects one more cookie per launch, and once there are about 68 of them the browser request header exceeds its limit and the page stops loading. It only applies on local addresses such as 127.0.0.1 and localhost.',
-    'rule.authCookieSweep.inactive': 'Not active in this environment',
 
     'panel.settingsNotReady': 'Settings service is not ready',
 

@@ -1,8 +1,9 @@
 /**
  * dsh-harden —— host 半边。
  *
- * 挂两个公开事件：`agent/turn-stopping`（serial）上跑规则 H1 与 H2，`agent/request-error`
- * （waterfall）上跑规则 H3。其余模块（上下文自动压缩、子代理通知聚合、后台 job 工具）
+ * 挂两个公开事件：`agent/turn-stopping`（serial）上跑规则 H1 与 H2，`agent/request-finish`
+ * （waterfall）上跑规则 H3——这个事件对每次走完流的尝试都派发（含成功），H3 先看
+ * `reason.kind` 只接失败。其余模块（上下文自动压缩、子代理通知聚合、后台 job 工具）
  * 由各自文件挂载。
  *
  * **为什么 H1 也挂收尾点。** 真机会话实测（2026-09-27）：工具调用失败的那个回合只有 1 步，
@@ -25,8 +26,8 @@ import { createRequire } from 'node:module'
 import type {
     Ctx,
     Logger,
-    RequestErrorAction,
-    RequestErrorPayload,
+    RequestFinishAction,
+    RequestFinishPayload,
     TurnStoppingPayload,
     会话查询面,
 } from './types.js'
@@ -55,7 +56,6 @@ import { mountSubagentAggregation } from './subagent-aggregate.js'
 import { mountRetryIntercept } from './retry-intercept.js'
 import { mountPtcBudget } from './ptc-budget.js'
 import { SETTINGS_NAMESPACE } from './config.js'
-import { AUTH_COOKIE_SWEEP_THRESHOLD } from './shared-format.js'
 
 /** 平台按这个 id 认配置 schema（`Config` 是平台侧的约定名，见 config.ts）。 */
 export { Config } from './config.js'
@@ -95,7 +95,7 @@ export function apply(ctx: Ctx, config: unknown): void {
 
     mountTurnSnapshotMemory(ctx)
     mountTurnStoppingGuard(ctx, logger, state, current)
-    mountRequestErrorGuard(ctx, logger, state, current)
+    mountRequestFinishGuard(ctx, logger, state, current)
 
     const now = current()
     logger.info?.(
@@ -109,9 +109,6 @@ export function apply(ctx: Ctx, config: unknown): void {
     )
     logger.info?.(`[harden] 规则「子代理通知聚合」= ${now.subagentAggregation ? '开' : '关'}`)
     logger.info?.(`[harden] 规则「突破 PTC 120 秒限制」= ${now.ptcBreakLimit ? '开' : '关'}`)
-    logger.info?.(
-        `[harden] 规则「旧认证 cookie 自动清理」= ${now.authCookieSweep ? '开' : '关'}（门槛 ${AUTH_COOKIE_SWEEP_THRESHOLD} 条）`,
-    )
 
     mountConfigApi(ctx, logger, config)
     mountContextCompaction(ctx, logger, () => current())
@@ -273,26 +270,30 @@ function considerEmptyTurnSteer(
 }
 
 /**
- * 挂规则 H3：`agent/request-error` 上判定「官方重试放弃后，要不要再补一轮」。
+ * 挂规则 H3：`agent/request-finish` 上判定「官方重试放弃后，要不要再补一轮」。
  *
- * **为什么先 await next()。** 平台官方的 `dsh-llm-retry` 挂在同一个点上，它自己
- * 还有重试名额时根本不调用下游；只有它放弃时才把控制权交给下一个监听器。所以这里
+ * **为什么先 await next()。** 平台官方的 `dsh-llm-retry` 挂在同一个点上，在 normal 模式
+ * 的名额内直接返回 retry、不调用下游；只有它放弃时才把控制权交给下一个监听器。所以这里
  * 先 `await next()` 拿到官方（以及任何更内层监听器）的决定——已经是 retry 就跟着走，
  * 否则才轮到本插件兜底。这个顺序在官方先注册或后注册两种情况下都成立。
+ *
+ * **0.4 的口径。** 官方在 normal 名额内不调下游，但「code 不在 retryableCodes」
+ * 「Retry-After 超 maxDelayMs」「retryPolicy 缺失」时会调 `next()`；`always` 模式更是
+ * 官方先调下游。所以插件另有 reason / signal / always 三道自守（见 `considerRetry`）。
  *
  * @param ctx - cordis 上下文。
  * @param logger - 日志出口。
  * @param state - 活状态（兜底重试记账）。
  * @param current - 现取现解包的配置读取器。
  */
-function mountRequestErrorGuard(
+function mountRequestFinishGuard(
     ctx: Ctx,
     logger: Logger,
     state: HardenState,
     current: () => Required<HardenConfig>,
 ): void {
-    ctx.on('agent/request-error', async (payloadRaw: unknown, nextRaw: unknown): Promise<unknown> => {
-        const next = nextRaw as () => Promise<RequestErrorAction>
+    ctx.on('agent/request-finish', async (payloadRaw: unknown, nextRaw: unknown): Promise<unknown> => {
+        const next = nextRaw as () => Promise<RequestFinishAction>
         const officialDecision = await next()
 
         try {
@@ -309,7 +310,7 @@ function mountRequestErrorGuard(
 /**
  * 判定 + 兜底重试。判定在 `retry.ts`，这里只做收窄载荷、读配置、写事件与记账。
  *
- * @param payloadRaw - `agent/request-error` 的载荷（形状由平台保证，这里按需收窄）。
+ * @param payloadRaw - `agent/request-finish` 的载荷（形状由平台保证，这里按需收窄）。
  * @param officialDecision - 更内层监听器（官方 retry）的决定。
  * @param state - 活状态（兜底重试记账）。
  * @param current - 配置读取器。
@@ -318,40 +319,52 @@ function mountRequestErrorGuard(
  */
 function considerRetry(
     payloadRaw: unknown,
-    officialDecision: RequestErrorAction,
+    officialDecision: RequestFinishAction,
     state: HardenState,
     current: () => Required<HardenConfig>,
     logger: Logger,
-): RequestErrorAction {
+): RequestFinishAction {
     if (officialDecision?.kind === 'retry') return officialDecision
 
-    const payload = payloadRaw as RequestErrorPayload | null
+    const payload = payloadRaw as RequestFinishPayload | null
     if (payload === null || typeof payload !== 'object') return officialDecision
+
+    // 这个事件对每次走完流的尝试都派发（含成功）：只有失败尝试才谈得上补重试。
+    const reason = payload.reason
+    if (reason.kind !== 'error' && reason.kind !== 'aborted') return officialDecision
+
+    // 用户取消的回合不补：写一对幻影重试事件既误导界面、又白耗一格名额（随后 loop 仍抛中止）。
+    if (payload.signal?.aborted === true) return officialDecision
+
+    // always 模式官方自己无上限重试、且它先调下游：插件不抢在它前面消耗名额、混写链。
+    if (payload.retryPolicy?.mode === 'always') return officialDecision
 
     const config = current()
     if (config.networkRetryCount <= 0) return officialDecision
 
-    if (matchesRetryTokens(payload.failure, config.networkRetryTokens) === false) return officialDecision
+    const failure = reason.failure
+    if (failure === undefined) return officialDecision
+    if (matchesRetryTokens(failure, config.networkRetryTokens) === false) return officialDecision
 
     const agent = payload.agent as unknown as object
-    // 载荷里没有 model（只有 provider），只能从 agent 的模型选择现取。取不到就记 '-'，不拿 provider
-    // 冒充：日志与 policyKey 里出现假 model 会让人以为路由切了；所有取不到的情况落在同一条链上。
-    const model = payload.agent.model?.current()?.model ?? '-'
+    // provider / model 都取本次请求实际发出的调用配置（与 request/header 一致）：provider 取错会让
+    // 落盘的 llm/retry 与打开的 request/header 对不上、平台整份拒读；model 编进 policyKey 决定链身份。
+    const model = payload.config.model ?? '-'
     const 坐标: RetryCoordinate = {
         turn: payload.turn,
         step: payload.step,
-        provider: payload.provider,
+        provider: payload.config.provider,
         model,
     }
     const 名额 = peekRetrySlot(state.retryBudgets, agent, 坐标, config.networkRetryCount)
     if (名额 === null) return officialDecision
 
     logger.info?.(
-        `[harden] 规则 H3 命中：turn=${payload.turn} step=${payload.step} provider=${payload.provider} ` +
-            `model=${model} code=${payload.failure?.code ?? '-'}，兜底重试（第 ${名额.count} 次）`,
+        `[harden] 规则 H3 命中：turn=${payload.turn} step=${payload.step} provider=${payload.config.provider} ` +
+            `model=${model} code=${failure.code ?? '-'}，兜底重试（第 ${名额.count} 次）`,
     )
 
-    const 事件组 = buildRetryEvents({ ...坐标, failure: payload.failure }, 名额.retryId, 名额.count, config.networkRetryCount)
+    const 事件组 = buildRetryEvents({ ...坐标, failure }, 名额.retryId, 名额.count, config.networkRetryCount)
     payload.agent.session.append(事件组.scheduledType, 事件组.scheduledData)
     // 名额只记「已经进日志的那一条」：先记会让写失败时账本比日志多一格，序号与日志对不上。
     commitRetrySlot(state.retryBudgets, agent, 坐标, 名额)

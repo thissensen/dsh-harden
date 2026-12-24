@@ -133,7 +133,7 @@ async function 获取文件签名(文件路径: string): Promise<文件签名> {
 }
 
 /**
- * 递归找出会话根目录下所有 `session.v4.jsonl.zstd` 文件路径。
+ * 递归找出会话根目录下所有 `session.v4.jsonl.zstd` 文件路径，跳过 `~deleting-` 删除残留目录。
  *
  * @param 会话根目录 - 会话仓库根目录。
  * @returns 命中的会话文件路径组。
@@ -147,7 +147,10 @@ export async function scanSessionFiles(会话根目录: string): Promise<string[
         for (const 条目 of 条目组) {
             const 子路径 = join(当前目录, 条目.name)
             if (条目.isDirectory()) {
-                待查目录组.push(子路径)
+                // 平台删会话先把目录 rename 成 `<目录>~deleting-<hex>` 再递归删：删失败留下的残留目录里
+                // 还留着会话文件，不跳过就会被当成正常会话扫。真实会话目录名经平台 encodeSegment 转写、
+                // 不含裸 `~deleting-`，按目录名过滤不会误伤。
+                if (条目.name.includes('~deleting-') === false) 待查目录组.push(子路径)
                 continue
             }
             if (条目.name === SESSION_FILE_NAME) 文件组.push(子路径)

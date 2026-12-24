@@ -10,7 +10,6 @@
 
 import { describe, expect, it } from 'vitest'
 import {
-    AUTH_COOKIE_SWEEP_THRESHOLD,
     COMPACTION_INSTRUCTION_MAX_LENGTH,
     DEFAULT_NETWORK_RETRY_COUNT,
     RETRY_COUNT_MAX,
@@ -117,10 +116,6 @@ describe('共享常量', () => {
         expect(RETRY_TOKENS_MAX_LENGTH).toBe(200)
         expect(TOOL_FAILURE_PREFIXES_MAX_LENGTH).toBe(2000)
         expect(COMPACTION_INSTRUCTION_MAX_LENGTH).toBe(10000)
-    })
-
-    it('认证 cookie 清理门槛是 20', () => {
-        expect(AUTH_COOKIE_SWEEP_THRESHOLD).toBe(20)
     })
 })
 

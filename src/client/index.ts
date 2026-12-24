@@ -9,8 +9,8 @@
  *   2. 把 zh / en 两份字典注册进平台的 locale 服务，给 section descriptor 写上命名空间；
  *   3. 挂一个 `settings.section`，渲染 `HardenPanel`。
  *
- * **只注册一个 `settings.section`。** 平台在渲染 section 列表时，第二个注册会抛错并让
- * 整页空白。
+ * **只注册一个 `settings.section`（项目自定约定）。** 平台事实（`0.4.0-alpha.1`）：它是
+ * `list/root` 槽，别的包各注册各的 id 并存，只有同 id 同 priority 重复注册才抛错。
  *
  * 除设置页 section 外，本壳还注册三处会话界面提示，都显示成一行浅色系统提示：
  *
@@ -29,7 +29,6 @@
 
 import { createElement } from 'react'
 import type { ReactElement } from 'react'
-import { 触发旧认证Cookie清理 } from './auth-cookie-sweep'
 import { en, LOCALE_NS, zh } from './locales'
 import type { PlatformTranslate } from './locales'
 import { NudgeRow } from './parts/nudge-row'
@@ -127,7 +126,6 @@ interface SessionEvent {
 /** 一次会话事件匹配。 */
 interface ConversationMatch {
     event: SessionEvent
-    id: string
     role: 'start' | 'update'
     location?: unknown
 }
@@ -315,11 +313,6 @@ export const inject = ['slots', 'locale', 'uiConversation']
  * @param ctx - client 根上下文。
  */
 export function apply(ctx: ClientContext): void {
-    // 页面一加载就把本机攒下来的旧认证 cookie 清一次：桌面端每次启动换端口，不清就会攒到
-    // 请求头撑爆上限、页面直接打不开。刻意不 await：本机端口抽风时不能把整份 client 插件的
-    // 激活（设置页 + 三条提示行）压在一次 HTTP 往返上。
-    void 触发旧认证Cookie清理()
-
     ctx.effect(() => ctx.locale.register(LOCALE_NS, { zh, en }), 'harden: locale dictionaries')
 
     const t = ctx.locale.bind(LOCALE_NS)

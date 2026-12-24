@@ -51,9 +51,6 @@ import type { AgentRegistryEntryLike, AgentRegistryService, Ctx, Logger } from '
 /** 工具名。与 job kind 同名——平台按 `<kind>-N` 生成 id。 */
 const TOOL_NAME = 'job_background'
 
-/** label 从 command 截取的字符数（description 缺省时用）。 */
-const LABEL_COMMAND_MAX = 60
-
 /** 沙箱模式字面量联合（本文件自用；不 import 平台类型，理由见 types.ts）。 */
 type SandboxModeLike = 'read-only' | 'workspace-write' | 'danger-full-access'
 
@@ -119,6 +116,8 @@ interface JobsServiceLike {
 interface JobSpecLike {
     kind: string
     label: string
+    /** 界面标题用；缺省时平台回落到 label（命令行预览与输出面板读的是 label）。 */
+    description?: string
     owner?: string
     output?: readonly JobOutputSourceLike[]
     run(): JobHooksLike
@@ -137,6 +136,8 @@ interface JobHooksLike {
 interface JobOutcomeLike {
     status: 'completed' | 'killed' | 'failed'
     detail?: string
+    /** 只有 completed 分支带：面板据此把非零退出的 completed 标成 failed。 */
+    exitCode?: number
     result?: string
 }
 
@@ -232,9 +233,9 @@ function sandboxNotes(
  * 与 `dsh-tool-pwsh/src/background.ts` 的 `processOutcome` 逐字一致。
  *
  * 把已落定的后台进程映射到通用 job-outcome 词汇：`killed` 保持 `killed`
- * （detail 记信号），其余一律 `completed`（detail 记退出码）。非零退出被
- * 报告而非失败，与前台渲染口径一致。sandbox 事实并入 detail——一个 job 的
- * 终态理由就是每个读者看到的唯一一行。
+ * （detail 记信号），其余一律 `completed`（detail 记退出码，另带 `exitCode`
+ * 供面板把非零退出标成 failed）。非零退出被报告而非失败，与前台渲染口径一致。
+ * sandbox 事实并入 detail——一个 job 的终态理由就是每个读者看到的唯一一行。
  * @param proc - 已落定的进程句柄。
  * @param escalationModes - 本组合 advertise 的升级目标。
  * @returns 供 `ctx.jobs` 登记的结果。
@@ -252,6 +253,7 @@ function processOutcome(
             : {
                   status: 'completed',
                   detail: `exit code: ${proc.exitCode ?? 0}`,
+                  exitCode: proc.exitCode ?? 0,
               }
     const notes = sandboxNotes(proc.sandbox, escalationModes)
     return notes.length === 0
@@ -540,7 +542,7 @@ export function mountJobBackground(
                 description: {
                     type: 'string',
                     description:
-                        'Human-readable one-line description; used as the job label when given. Defaults to the first 60 characters of command.',
+                        'Clear, concise description of what this command does in active voice, 5-10 words (shown as the job heading in the UI).',
                 },
                 workdir: {
                     type: 'string',
@@ -621,7 +623,8 @@ export function mountJobBackground(
                 let proc: ShellExecutionLike | undefined
                 const jobId = jobs.start({
                     kind: TOOL_NAME,
-                    label: args.description ?? args.command.slice(0, LABEL_COMMAND_MAX),
+                    label: args.command,
+                    ...(args.description !== undefined ? { description: args.description } : {}),
                     owner: typedExec.agent?.id,
                     output: processSources(() => proc),
                     run: () => {

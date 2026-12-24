@@ -32,12 +32,10 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
-    AUTH_COOKIE_SWEEP_THRESHOLD,
     DEFAULT_NETWORK_RETRY_COUNT,
     RETRY_COUNT_MAX,
     RETRY_COUNT_MIN,
     解析压缩阈值,
-    是否回环主机名,
     是否有更新版本,
 } from '../../host/shared-format'
 import { fetchJson, postJson } from '../harden-api'
@@ -80,7 +78,6 @@ interface HardenSettings {
     compactionScope: CompactionScope
     compactionThreshold: string
     compactionInstruction: string
-    authCookieSweep: boolean
 }
 
 /** 面板加载状态机。 */
@@ -150,7 +147,6 @@ async function loadSettings(): Promise<HardenSettings> {
         compactionScope: readCompactionScope(fields.compactionScope),
         compactionThreshold: typeof fields.compactionThreshold === 'string' ? fields.compactionThreshold : '200K',
         compactionInstruction: typeof fields.compactionInstruction === 'string' ? fields.compactionInstruction : '',
-        authCookieSweep: typeof fields.authCookieSweep === 'boolean' ? fields.authCookieSweep : true,
     }
 }
 
@@ -444,30 +440,7 @@ function renderBody(
             createElement('div', { style: CARD_DESC }, t('rule.retryIntercept.desc')),
         ),
         createElement(SessionRepairCard, { t }),
-        // 开关**不禁用**：非回环只说明「这里不干活」，同一份配置换到本机地址打开时仍然有效——
-        // 禁用会让用户以为弄坏了什么。
-        renderSwitchCard({
-            title: t('rule.authCookieSweep.title'),
-            description: t('rule.authCookieSweep.desc'),
-            help: t('rule.authCookieSweep.help', { p1: AUTH_COOKIE_SWEEP_THRESHOLD }),
-            checked: state.settings.authCookieSweep,
-            disabled: busy,
-            note: 是回环页面() ? undefined : t('rule.authCookieSweep.inactive'),
-            onToggle: async (next) => {
-                await onPatch({ authCookieSweep: next })
-            },
-        }),
     )
-}
-
-/**
- * 当前页面地址是否本机回环。
- *
- * 清理只在回环地址上动手（host 侧另有一道独立复核）；非回环时卡片上标一行灰字说明。
- * **只在渲染时调用**——模块顶层调 `location` 会让没有 location 的环境在 import 时就炸。
- */
-function 是回环页面(): boolean {
-    return 是否回环主机名(location.hostname)
 }
 
 /** 一张开关卡片的渲染参数。 */
@@ -477,8 +450,6 @@ interface SwitchCardProps {
     help: string
     checked: boolean
     disabled: boolean
-    /** 描述行下方的解释文本（可空）；**不是行尾控件槽**——行尾那一格留给控件（见 `03-模块规格.md` §模块二 §UI 形态）。 */
-    note?: string
     onToggle: (next: boolean) => void
 }
 
@@ -505,8 +476,6 @@ function renderSwitchCard(props: SwitchCardProps): ReactElement {
             }),
         ),
         createElement('div', { style: CARD_DESC }, props.description),
-        // 解释文本区：位置在描述下方、**不是行尾控件槽**（行尾那一格留给控件，见 `03-模块规格.md` §模块二 §UI 形态）。
-        props.note === undefined ? null : createElement('div', { style: FORCED_LABEL }, props.note),
     )
 }
 
